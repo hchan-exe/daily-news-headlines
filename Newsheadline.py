@@ -5,8 +5,10 @@ import mimetypes
 import os
 import re
 import smtplib
-import time
 import ssl
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from email.mime.application import MIMEApplication
@@ -20,6 +22,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 import pandas as pd
 import requests
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 try:
     import pythoncom
@@ -123,6 +127,30 @@ results = []
 seen_titles = []
 filePath = os.path.dirname(os.path.abspath(__file__))
 _LOCAL_IMAGE_CACHE = {}
+_THREAD_LOCAL = threading.local()
+
+
+def get_http_session():
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        retry = Retry(
+            total=2,
+            backoff_factor=0.4,
+            status_forcelist=(500, 502, 503, 504),
+            allowed_methods=frozenset({"GET", "HEAD"}),
+        )
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=retry)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _THREAD_LOCAL.session = session
+    return session
+
+
+def http_get(url, **kwargs):
+    kwargs.setdefault("headers", headers)
+    kwargs.setdefault("timeout", 25)
+    return get_http_session().get(url, **kwargs)
 
 
 def ensure_logos():
@@ -293,7 +321,7 @@ def add_result(source, title, url, summary="", image_url=""):
 
 
 def fetch_soup(url, parser="html.parser"):
-    response = requests.get(url, headers=headers, timeout=30)
+    response = http_get(url, timeout=30)
     response.raise_for_status()
     parsers = ["xml", "html.parser"] if parser == "xml" else [parser]
     last_error = None
@@ -315,6 +343,8 @@ def fetch_soup(url, parser="html.parser"):
 def strip_html(text):
     if not text:
         return ""
+    if "<" not in text and "&" not in text:
+        return " ".join(text.split())
     return BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
 
 
@@ -363,26 +393,35 @@ def parse_bloomberg_published_at(value):
 
 
 def collect_bloomberg_rss_items():
-    items = []
-    seen_urls = set()
-    for feed_url in BLOOMBERG_SUMMARY_FEEDS:
+    def _fetch_feed(feed_url):
         try:
             soup = fetch_soup(feed_url, parser="xml")
         except Exception as exc:
             print(f"Bloomberg feed skipped ({feed_url}): {exc}")
-            continue
+            return []
+        rows = []
         for item in soup.find_all("item"):
             url = item.link.text.strip() if item.link else ""
-            if not url or url in seen_urls:
+            if not url:
                 continue
-            seen_urls.add(url)
-            items.append(
+            rows.append(
                 {
                     "title": item.title.text.strip() if item.title else "",
                     "url": url,
                     "summary": item.description.text.strip() if item.description else "",
                 }
             )
+        return rows
+
+    items = []
+    seen_urls = set()
+    with ThreadPoolExecutor(max_workers=len(BLOOMBERG_SUMMARY_FEEDS)) as pool:
+        for feed_items in pool.map(_fetch_feed, BLOOMBERG_SUMMARY_FEEDS):
+            for entry in feed_items:
+                if entry["url"] in seen_urls:
+                    continue
+                seen_urls.add(entry["url"])
+                items.append(entry)
     return items
 
 
@@ -397,11 +436,26 @@ def bloomberg_summary_index():
     return index
 
 
+def is_noise_summary_line(text):
+    lowered = text.lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "bloomberg opinion columnist",
+            "was previously",
+            "bureau chief",
+            "houses the ",
+            "headquarters, in ",
+            "photographer:",
+            "source:",
+        )
+    )
+
+
 def lookup_archive_snapshot(url):
     """Redirect target of /newest/ when a real snapshot already exists."""
-    response = requests.get(
+    response = http_get(
         f"https://archive.ph/newest/{url}",
-        headers=headers,
         timeout=20,
         allow_redirects=False,
     )
@@ -427,7 +481,7 @@ def summary_from_archive_html(page_html, title):
         text = " ".join(element.get_text(" ", strip=True).split())
         if len(text) < 80 or len(text) > 450:
             continue
-        if normalize_title(text) == title_key:
+        if normalize_title(text) == title_key or is_noise_summary_line(text):
             continue
         return text
     return ""
@@ -437,7 +491,7 @@ def fetch_archive_summary(url, title):
     snapshot = lookup_archive_snapshot(url)
     if not snapshot:
         return ""
-    response = requests.get(snapshot, headers=headers, timeout=30)
+    response = http_get(snapshot, timeout=30)
     if response.status_code != 200 or "Are you a robot" in response.text[:500]:
         return ""
     return summary_from_archive_html(response.text, title)
@@ -453,14 +507,14 @@ def summary_from_reader_text(markdown, title):
             continue
         if not started or len(line) < 80:
             continue
-        if normalize_title(line) == normalize_title(title):
+        if normalize_title(line) == normalize_title(title) or is_noise_summary_line(line):
             continue
         return line[:500]
     return ""
 
 
 def fetch_reader_summary(url, title):
-    response = requests.get(f"https://r.jina.ai/{url}", headers=headers, timeout=35)
+    response = http_get(f"https://r.jina.ai/{url}", timeout=35)
     if response.status_code != 200:
         return ""
     return summary_from_reader_text(response.text, title)
@@ -502,7 +556,7 @@ def fetch_bloomberg_popular_stories():
     request_headers = dict(headers)
     request_headers["Accept"] = "application/json,text/plain,*/*"
     request_headers["Referer"] = BLOOMBERG_LATEST_URL
-    response = requests.get(BLOOMBERG_POPULAR_URL, headers=request_headers, timeout=30)
+    response = http_get(BLOOMBERG_POPULAR_URL, headers=request_headers, timeout=30)
     response.raise_for_status()
     payload = response.json()
     stories = payload.get("Story|All") or []
@@ -540,17 +594,7 @@ def scrape_bloomberg(limit=None):
 
     summaries = bloomberg_summary_index()
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-    budget = {
-        "rss": 0,
-        "archive": 0,
-        "reader": 0,
-        "missing": 0,
-        "archive_tries": 0,
-        "reader_tries": 0,
-        "archive_off": False,
-        "reader_off": False,
-    }
-    count = 0
+    candidates = []
     for story in stories:
         title = (story.get("headline") or "").strip()
         url = normalize_bloomberg_url(story.get("url") or "")
@@ -559,21 +603,67 @@ def scrape_bloomberg(limit=None):
         published_at = parse_bloomberg_published_at(story.get("publishedAt") or "")
         if published_at is not None and published_at < cutoff:
             continue
-        summary = fill_bloomberg_summary(url, title, summaries.get(url, ""), budget)
+        candidates.append(
+            {
+                "title": title,
+                "url": url,
+                "summary": summaries.get(url, ""),
+                "image_url": bloomberg_thumbnail(story.get("thumbnailUrl") or ""),
+            }
+        )
+        if len(candidates) >= limit:
+            break
+
+    rss_hits = sum(1 for c in candidates if c["summary"])
+    archive_hits = 0
+    archive_tries = 0
+    for item in candidates:
+        if item["summary"] or archive_tries >= ARCHIVE_SUMMARY_LIMIT:
+            continue
+        archive_tries += 1
+        try:
+            text = fetch_archive_summary(item["url"], item["title"])
+        except Exception as exc:
+            print(f"Archive lookup stopped: {exc}")
+            break
+        time.sleep(1)
+        if text:
+            item["summary"] = text
+            archive_hits += 1
+
+    reader_targets = [item for item in candidates if not item["summary"]][:READER_SUMMARY_LIMIT]
+    reader_hits = 0
+    if reader_targets:
+        def _fetch_reader(entry):
+            try:
+                return entry, fetch_reader_summary(entry["url"], entry["title"])
+            except Exception:
+                return entry, ""
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for entry, text in pool.map(_fetch_reader, reader_targets):
+                if text:
+                    entry["summary"] = text
+                    reader_hits += 1
+
+    count = 0
+    missing = 0
+    for item in candidates:
+        if not item["summary"]:
+            missing += 1
         if add_result(
             "Bloomberg",
-            title,
-            url,
-            summary=summary,
-            image_url=bloomberg_thumbnail(story.get("thumbnailUrl") or ""),
+            item["title"],
+            item["url"],
+            summary=item["summary"],
+            image_url=item["image_url"],
         ):
             count += 1
-        if count >= limit:
-            break
+
     print(
         "Bloomberg summaries: "
-        f"rss={budget['rss']} archive={budget['archive']} "
-        f"reader={budget['reader']} missing={budget['missing']}"
+        f"rss={rss_hits} archive={archive_hits} "
+        f"reader={reader_hits} missing={missing}"
     )
     if count == 0:
         scrape_bloomberg_from_rss(min(limit, 10))
@@ -583,7 +673,7 @@ def enrich_article_metadata(article):
     if article.get("summary") and article.get("image_url"):
         return article
     try:
-        response = requests.get(article["url"], headers=headers, timeout=20)
+        response = http_get(article["url"], timeout=20)
         if response.status_code != 200:
             return article
         soup = BeautifulSoup(response.content, "html.parser")
@@ -690,7 +780,7 @@ def fetch_reuters_section_articles(section_id):
     request_headers = dict(headers)
     request_headers["Accept"] = "application/json"
     request_headers["Referer"] = "https://www.reuters.com" + section_id
-    response = requests.get(url, headers=request_headers, timeout=25)
+    response = http_get(url, headers=request_headers, timeout=25)
     response.raise_for_status()
     payload = response.json()
     return ((payload.get("result") or {}).get("articles")) or []
@@ -766,39 +856,73 @@ def scrape_reuters_sitemap(limit):
 
 
 def scrape_reuters_bing(limit):
-    """Section pages are captcha-walled. Bing still lists each markets section."""
-    count = 0
+    """Section pages are DataDome-walled. Combine Bing and Google News RSS for 24h markets."""
+    feed_specs = [
+        (label, section_id.rstrip("/"), f"https://www.bing.com/news/search?format=rss&count=40&q={requests.utils.quote(f'site:reuters.com{section_id.rstrip(chr(47))}')}", "bing")
+        for label, section_id in REUTERS_SECTIONS
+    ]
+    feed_specs.append(
+        ("Markets", "/markets", f"https://www.bing.com/news/search?format=rss&count=40&q={requests.utils.quote('site:reuters.com/markets')}", "bing")
+    )
     for label, section_id in REUTERS_SECTIONS:
         section_path = section_id.rstrip("/")
-        query = requests.utils.quote(f"site:reuters.com{section_path}")
-        soup = fetch_soup(
-            f"https://www.bing.com/news/search?format=rss&count=40&q={query}",
-            parser="xml",
+        feed_specs.append(
+            (label, section_path, f"https://news.google.com/rss/search?q=site:reuters.com{section_path}+when:1d&hl=en-US&gl=US&ceid=US:en", "google")
         )
-        section_count = 0
-        for item in soup.find_all("item"):
+    feed_specs.append(
+        ("Markets", "/markets", "https://news.google.com/rss/search?q=site:reuters.com/markets+when:1d&hl=en-US&gl=US&ceid=US:en", "google")
+    )
+
+    def _fetch_feed(spec):
+        label, section_path, feed_url, kind = spec
+        try:
+            soup = fetch_soup(feed_url, parser="xml")
+        except Exception:
+            return label, section_path, kind, []
+        return label, section_path, kind, soup.find_all("item")
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        fetched = list(pool.map(_fetch_feed, feed_specs))
+
+    count = 0
+    region_counts = {}
+    for label, section_path, kind, items in fetched:
+        if count >= limit:
+            break
+        added_here = 0
+        for item in items:
             if count >= limit:
                 break
             title = item.title.text.strip() if item.title else ""
             title = re.sub(r"\s+-\s+Reuters$", "", title).strip()
-            article_url = extract_bing_news_url(item.link.text.strip() if item.link else "")
-            path = urlparse(article_url).path
-            if not title or not path.startswith(section_path):
-                continue
+            raw_link = item.link.text.strip() if item.link else ""
+            if kind == "bing":
+                article_url = extract_bing_news_url(raw_link)
+                path = urlparse(article_url).path
+                if not title or not path.startswith(section_path):
+                    continue
+                summary = strip_html(item.description.text if item.description else "")
+                if is_weak_summary(summary, title):
+                    summary = ""
+                image_url = _xml_text(item, "Image")
+            else:
+                article_url = raw_link
+                if not title or not article_url:
+                    continue
+                summary = ""
+                image_url = ""
             published_at = parse_news_datetime(item.pubDate.text if item.pubDate else "")
             if not reuters_within_24h(published_at):
                 continue
-            summary = strip_html(item.description.text if item.description else "")
-            if is_weak_summary(summary, title):
-                summary = ""
-            summary = f"{label}. {summary}".strip()
-            image_url = _xml_text(item, "Image")
-            if add_result("Reuters", title, article_url, summary=summary, image_url=image_url):
+            full_summary = f"{label}. {summary}".strip() if summary else f"{label}."
+            if add_result("Reuters", title, article_url, summary=full_summary, image_url=image_url):
                 count += 1
-                section_count += 1
-        print(f"Reuters {label}: {section_count} from the last 24h")
-        if count >= limit:
-            break
+                added_here += 1
+        region_counts[label] = region_counts.get(label, 0) + added_here
+
+    for label in ("US", "Asia Pacific", "Europe", "Markets"):
+        if region_counts.get(label):
+            print(f"Reuters {label}: {region_counts[label]} from the last 24h")
     return count
 
 
@@ -842,24 +966,37 @@ def scrape_financial_times(limit=None):
             break
 
 
+def enrich_articles_batch(entries):
+    """Fetch missing summary/og:image in parallel while preserving input order."""
+    if not entries:
+        return []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return list(pool.map(enrich_article_metadata, entries))
+
+
 def scrape_seeking_alpha(limit=None):
     limit = limit or SOURCE_LIMITS["Seeking Alpha"]
     soup = fetch_soup("https://seekingalpha.com/market-news/trending")
-    count = 0
+    pending = []
     local_seen = set()
     for link in soup.select('a[href*="/article/"], a[href*="/news/"]'):
         title = link.get_text(strip=True)
         url = link.get("href", "")
-        if not title or not url or title in local_seen:
+        if not title or not url or title in local_seen or is_duplicate_title(title):
             continue
         local_seen.add(title)
         if url.startswith("/"):
             url = "https://seekingalpha.com" + url
-        article = enrich_article_metadata({"url": url, "summary": "", "image_url": ""})
+        pending.append({"title": title, "url": url, "summary": "", "image_url": ""})
+        if len(pending) >= limit:
+            break
+
+    count = 0
+    for article in enrich_articles_batch(pending):
         if add_result(
             "Seeking Alpha",
-            title,
-            url,
+            article["title"],
+            article["url"],
             summary=article.get("summary", ""),
             image_url=article.get("image_url", ""),
         ):
@@ -875,17 +1012,26 @@ def scrape_cnbc(limit=None):
         "partnerId=wrss01&id=100003114",
         parser="xml",
     )
-    count = 0
+    pending = []
+    local_seen = set()
     for item in soup.find_all("item"):
         title = item.title.text.strip() if item.title else ""
         url = item.link.text.strip() if item.link else ""
+        if not title or not url or title in local_seen or is_duplicate_title(title):
+            continue
+        local_seen.add(title)
         summary = strip_html(item.description.text if item.description else "")
-        article = enrich_article_metadata({"url": url, "summary": summary, "image_url": ""})
+        pending.append({"title": title, "url": url, "summary": summary, "image_url": ""})
+        if len(pending) >= limit:
+            break
+
+    count = 0
+    for article in enrich_articles_batch(pending):
         if add_result(
             "CNBC",
-            title,
-            url,
-            summary=article.get("summary", summary),
+            article["title"],
+            article["url"],
+            summary=article.get("summary", ""),
             image_url=article.get("image_url", ""),
         ):
             count += 1
@@ -899,7 +1045,7 @@ def fetch_wallstreetcn_article_detail(article_id):
         f"{article_id}?extract=0"
     )
     try:
-        response = requests.get(api_url, headers=headers, timeout=20)
+        response = http_get(api_url, timeout=20)
         response.raise_for_status()
         data = response.json().get("data", {})
         summary = data.get("content_short", "").strip()
@@ -915,18 +1061,33 @@ def scrape_wallstreetcn(limit=None):
     """Scrape 华尔街见闻 homepage 最热文章 ranked list."""
     limit = limit or SOURCE_LIMITS["華爾街見聞"]
     api_url = "https://api-one-wscn.awtmt.com/apiv1/content/articles/hot?period=all"
-    response = requests.get(api_url, headers=headers, timeout=30)
+    response = http_get(api_url, timeout=30)
     response.raise_for_status()
     data = response.json().get("data", {})
     items = data.get("day_items") or []
-    count = 0
+    pending = []
+    local_seen = set()
     for item in items:
         title = item.get("title", "").strip()
         url = item.get("uri", "").strip()
         article_id = item.get("id")
-        if not title or not url:
+        if not title or not url or title in local_seen or is_duplicate_title(title):
             continue
+        local_seen.add(title)
+        pending.append((title, url, article_id))
+        if len(pending) >= limit:
+            break
+
+    def _fetch(entry):
+        title, url, article_id = entry
         summary, image = fetch_wallstreetcn_article_detail(article_id)
+        return title, url, summary, image
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        enriched = list(pool.map(_fetch, pending))
+
+    count = 0
+    for title, url, summary, image in enriched:
         if add_result("華爾街見聞", title, url, summary=summary, image_url=image):
             count += 1
         if count >= limit:
@@ -940,24 +1101,31 @@ def scrape_hket(limit=None):
         "https://www.bing.com/news/search?q=site:hket.com&format=rss",
         parser="xml",
     )
-    count = 0
+    pending = []
+    local_seen = set()
     for item in soup.find_all("item"):
         title = item.title.text.strip() if item.title else ""
         bing_link = item.link.text.strip() if item.link else ""
         article_url = extract_bing_news_url(bing_link)
         if not title or not article_url or "hket.com" not in article_url:
             continue
+        if title in local_seen or is_duplicate_title(title):
+            continue
+        local_seen.add(title)
         summary = strip_html(item.description.text if item.description else "")
         if is_weak_summary(summary, title):
             summary = ""
-        article = enrich_article_metadata(
-            {"url": article_url, "summary": summary, "image_url": ""}
-        )
+        pending.append({"title": title, "url": article_url, "summary": summary, "image_url": ""})
+        if len(pending) >= limit:
+            break
+
+    count = 0
+    for article in enrich_articles_batch(pending):
         if add_result(
             "香港經濟日報",
-            title,
-            article_url,
-            summary=article.get("summary", summary),
+            article["title"],
+            article["url"],
+            summary=article.get("summary", ""),
             image_url=article.get("image_url", ""),
         ):
             count += 1
@@ -968,7 +1136,8 @@ def scrape_hket(limit=None):
 def scrape_hkej(limit=None):
     limit = limit or SOURCE_LIMITS["信報財經"]
     soup = fetch_soup("https://www1.hkej.com/dailynews/finnews")
-    count = 0
+    pending = []
+    local_seen = set()
     for paragraph in soup.select("p.top_news_right_detail"):
         link = paragraph.find("a")
         if not link:
@@ -977,11 +1146,19 @@ def scrape_hkej(limit=None):
         url = link.get("href", "").strip()
         if url.startswith("/"):
             url = "https://www1.hkej.com" + url
-        article = enrich_article_metadata({"url": url, "summary": "", "image_url": ""})
+        if not title or not url or title in local_seen or is_duplicate_title(title):
+            continue
+        local_seen.add(title)
+        pending.append({"title": title, "url": url, "summary": "", "image_url": ""})
+        if len(pending) >= limit:
+            break
+
+    count = 0
+    for article in enrich_articles_batch(pending):
         if add_result(
             "信報財經",
-            title,
-            url,
+            article["title"],
+            article["url"],
             summary=article.get("summary", ""),
             image_url=article.get("image_url", ""),
         ):
@@ -1021,7 +1198,7 @@ def load_image_bytes(image_ref, referer=""):
         if safe_referer:
             request_headers["Referer"] = safe_referer
         try:
-            response = requests.get(image_ref, headers=request_headers, timeout=15)
+            response = http_get(image_ref, headers=request_headers, timeout=15)
         except Exception:
             return b""
         content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
@@ -1065,10 +1242,10 @@ def make_thumbnail(raw_bytes):
 def collect_inline_images(articles):
     """Attach thumbs as cid: parts. Data-URI and remote src are blocked on mobile mail."""
     cache = {}
-    inline = []
-    photo_count = 0
-    logo_count = 0
-    for index, article in enumerate(articles):
+    cache_lock = threading.Lock()
+
+    def _build_thumb(index_and_article):
+        index, article = index_and_article
         image_url = (article.get("image_url") or "").strip()
         logo = DEFAULT_IMAGES.get(article.get("source", ""), "")
         candidates = []
@@ -1081,11 +1258,14 @@ def collect_inline_images(articles):
         subtype = "jpeg"
         used_photo = False
         for candidate in candidates:
-            cache_key = (candidate, article.get("url", "") if is_remote_image_url(candidate) else "")
-            if cache_key not in cache:
-                referer = article.get("url", "") if is_remote_image_url(candidate) else ""
-                cache[cache_key] = load_image_bytes(candidate, referer=referer)
-            raw = cache[cache_key]
+            referer = article.get("url", "") if is_remote_image_url(candidate) else ""
+            cache_key = (candidate, request_referer(referer) if referer else "")
+            with cache_lock:
+                raw = cache.get(cache_key)
+            if raw is None:
+                raw = load_image_bytes(candidate, referer=referer)
+                with cache_lock:
+                    cache[cache_key] = raw
             if not raw:
                 continue
             thumb, subtype = make_thumbnail(raw)
@@ -1093,14 +1273,15 @@ def collect_inline_images(articles):
                 used_photo = candidate == image_url and is_remote_image_url(candidate)
                 break
         if not thumb:
-            inline.append(None)
-            continue
-        if used_photo:
-            photo_count += 1
-        else:
-            logo_count += 1
-        cid = f"thumb{index}"
-        inline.append((cid, thumb, subtype))
+            return None, False
+        return (f"thumb{index}", thumb, subtype), used_photo
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(_build_thumb, enumerate(articles)))
+
+    inline = [item for item, _used in outcomes]
+    photo_count = sum(1 for item, used in outcomes if item and used)
+    logo_count = sum(1 for item, used in outcomes if item and not used)
     print(
         f"Inline thumbnails: {photo_count} article images, "
         f"{logo_count} logos, {len(articles) - photo_count - logo_count} missing"
@@ -1301,14 +1482,15 @@ def send_email_outlook(subject, html_body):
     mail.Send()
 
 
+if not SEND_EMAIL or os.environ.get("SKIP_EMAIL", "").strip().lower() in {"1", "true", "yes"}:
+    print("Email sending is paused. CSV saved; nothing was sent.")
+    raise SystemExit(0)
+
 use_smtp = bool(EMAIL_USER and EMAIL_PASS)
 subject = f"{EMAIL_SUBJECT_PREFIX} - {today}"
 inline_images = collect_inline_images(articles)
 html_body = build_digest_email(articles, today, inline_images)
 running_on_actions = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
-if not SEND_EMAIL or os.environ.get("SKIP_EMAIL", "").strip().lower() in {"1", "true", "yes"}:
-    print("Email sending is paused. CSV saved; nothing was sent.")
-    raise SystemExit(0)
 
 try:
     if use_smtp:
