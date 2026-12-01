@@ -39,8 +39,12 @@ MAX_TOTAL = 160
 DEDUP_SIMILAR_TITLES = True
 DEDUP_THRESHOLD = 0.75
 EMAIL_SUBJECT_PREFIX = "Daily News Headlines"
-# Pause delivery while the digest is being reviewed. The CSV is still written.
-SEND_EMAIL = False
+SEND_EMAIL = True
+
+# Optional LLM briefing at the top of the email (OpenAI-compatible /v1/chat/completions).
+LLM_API_KEY = (os.environ.get("LLM_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini").strip()
 
 # Email: set EMAIL_USER + EMAIL_PASS (Gmail App Password) to send via SMTP.
 # Falls back to local Outlook on Windows when SMTP secrets are not set.
@@ -59,7 +63,7 @@ SOURCE_LIMITS = {
     "Bloomberg": 50,
     "Reuters": 60,
     "Financial Times": 5,
-    "Seeking Alpha": 3,
+    "Seeking Alpha": 5,
     "CNBC": 5,
     "華爾街見聞": 10,
     "香港經濟日報": 5,
@@ -855,6 +859,18 @@ def scrape_reuters_sitemap(limit):
     return count
 
 
+def is_reuters_quote_title(title):
+    """Filter out stock quote / ticker lookup pages from Google News Reuters results."""
+    cleaned = (title or "").strip()
+    if not cleaned:
+        return True
+    if "stock price & latest news" in cleaned.lower():
+        return True
+    if re.match(r"^[A-Za-z0-9._-]{1,12}\.[A-Za-z]{1,4}(?:\s*-\s*)?$", cleaned):
+        return True
+    return False
+
+
 def scrape_reuters_bing(limit):
     """Section pages are DataDome-walled. Combine Bing and Google News RSS for 24h markets."""
     feed_specs = [
@@ -895,6 +911,8 @@ def scrape_reuters_bing(limit):
                 break
             title = item.title.text.strip() if item.title else ""
             title = re.sub(r"\s+-\s+Reuters$", "", title).strip()
+            if is_reuters_quote_title(title):
+                continue
             raw_link = item.link.text.strip() if item.link else ""
             if kind == "bing":
                 article_url = extract_bing_news_url(raw_link)
@@ -1289,7 +1307,106 @@ def collect_inline_images(articles):
     return inline
 
 
-def build_digest_email(articles, date_str, inline_images):
+def generate_market_briefing(articles, date_str):
+    """Call an OpenAI-compatible LLM to synthesize a 24h global market commentary."""
+    if not LLM_API_KEY:
+        return ""
+
+    digest_lines = []
+    for idx, article in enumerate(articles, 1):
+        line = f"{idx}. [{article['source']}] {article['title']}"
+        summary = (article.get("summary") or "").strip()
+        if summary:
+            line += f" — {summary[:260]}"
+        digest_lines.append(line)
+
+    prompt = (
+        f"You are a senior global macro & financial markets analyst preparing a morning briefing for {date_str}.\n"
+        "Read all the headlines and summaries below from the last 24 hours across Bloomberg, Reuters, FT, CNBC, "
+        "WallstreetCN, HKET, HKEJ, and Seeking Alpha. Merge overlapping stories and write a crisp, factual briefing in plain text:\n\n"
+        "Market Overview:\n"
+        "2-4 sentences summarizing the key global market moves and macro/geopolitical backdrop across the US, Europe, and Asia.\n\n"
+        "Key Themes (Last 24h):\n"
+        "- 5 to 7 concise bullet points grouping the most important developments (e.g. AI/tech, central banks/rates, China/Asia, Europe, deals/earnings).\n"
+        "Keep it objective, scannable, and free of markdown bolding (**)."
+    )
+
+    try:
+        response = requests.post(
+            f"{LLM_BASE_URL}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {LLM_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": LLM_MODEL,
+                "temperature": 0.2,
+                "max_tokens": 700,
+                "messages": [
+                    {"role": "system", "content": "You write concise, institutional-grade daily market briefings."},
+                    {"role": "user", "content": prompt + "\n\n" + "\n".join(digest_lines)},
+                ],
+            },
+            timeout=60,
+        )
+        response.raise_for_status()
+        data = response.json()
+        content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        if content:
+            print(f"LLM market briefing generated ({len(content)} chars via {LLM_MODEL}).")
+        return content
+    except Exception as exc:
+        print(f"LLM market briefing skipped: {exc}")
+        return ""
+
+
+def format_briefing_html(briefing_text):
+    if not briefing_text:
+        return ""
+    blocks = []
+    bullets = []
+
+    def _flush_bullets():
+        if not bullets:
+            return
+        items = "".join(
+            f'<li style="margin:0 0 6px;">{html.escape(b)}</li>' for b in bullets
+        )
+        blocks.append(
+            f'<ul style="margin:6px 0 10px;padding-left:18px;font-size:13px;line-height:1.45;color:#222222;">{items}</ul>'
+        )
+        bullets.clear()
+
+    for raw_line in briefing_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            _flush_bullets()
+            continue
+        if line.startswith(("- ", "• ", "* ")):
+            bullets.append(line[2:].strip())
+        elif line.endswith(":") and len(line) <= 45:
+            _flush_bullets()
+            blocks.append(
+                f'<p style="margin:10px 0 4px;font-size:13px;font-weight:bold;color:#111111;">{html.escape(line)}</p>'
+            )
+        else:
+            _flush_bullets()
+            blocks.append(
+                f'<p style="margin:0 0 8px;font-size:13px;line-height:1.45;color:#222222;">{html.escape(line)}</p>'
+            )
+    _flush_bullets()
+
+    return (
+        '<div style="background:#f7f8fa;border:1px solid #e5e7eb;border-radius:6px;'
+        'padding:14px 16px;margin:0 0 22px;">'
+        '<p style="margin:0 0 6px;font-size:11px;font-weight:bold;letter-spacing:0.6px;'
+        'text-transform:uppercase;color:#4b5563;">24h Summary &amp; Market Commentary</p>'
+        + "".join(blocks)
+        + "</div>"
+    )
+
+
+def build_digest_email(articles, date_str, inline_images, briefing_text=""):
     items_html = []
     thumb_px = THUMB_DISPLAY_PX
 
@@ -1340,6 +1457,7 @@ def build_digest_email(articles, date_str, inline_images):
             """
         )
 
+    briefing_html = format_briefing_html(briefing_text)
     html_body = f"""
     <html>
       <body style="font-family:Arial,Helvetica,sans-serif;margin:0;padding:0;color:#111111;">
@@ -1350,6 +1468,7 @@ def build_digest_email(articles, date_str, inline_images):
           <p style="text-align:center;color:#888888;font-size:12px;margin:0 0 20px;">
             {len(articles)} headlines
           </p>
+          {briefing_html}
           {''.join(items_html)}
         </div>
       </body>
@@ -1404,7 +1523,7 @@ df.to_csv(csv_path, encoding="utf_8_sig")
 print(f"Saved CSV: {csv_path} ({len(df)} headlines)")
 
 
-def send_email_smtp(subject, html_body, inline_images, attachment_path=None):
+def send_email_smtp(subject, html_body, inline_images, attachment_path=None, briefing_text=""):
     if not EMAIL_USER or not EMAIL_PASS:
         raise RuntimeError("EMAIL_USER / EMAIL_PASS not set")
     if not EMAIL_TO:
@@ -1426,6 +1545,8 @@ def send_email_smtp(subject, html_body, inline_images, attachment_path=None):
 
     alt = MIMEMultipart("alternative")
     plain_lines = [subject, "", f"{len(articles)} headlines", ""]
+    if briefing_text:
+        plain_lines.extend(["=== 24h Summary & Market Commentary ===", briefing_text, ""])
     for article in articles:
         plain_lines.append(f"- [{article['source']}] {article['title']}")
         plain_lines.append(f"  {article['url']}")
@@ -1488,13 +1609,20 @@ if not SEND_EMAIL or os.environ.get("SKIP_EMAIL", "").strip().lower() in {"1", "
 
 use_smtp = bool(EMAIL_USER and EMAIL_PASS)
 subject = f"{EMAIL_SUBJECT_PREFIX} - {today}"
+briefing_text = generate_market_briefing(articles, today)
 inline_images = collect_inline_images(articles)
-html_body = build_digest_email(articles, today, inline_images)
+html_body = build_digest_email(articles, today, inline_images, briefing_text=briefing_text)
 running_on_actions = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
 
 try:
     if use_smtp:
-        send_email_smtp(subject, html_body, inline_images, attachment_path=csv_path)
+        send_email_smtp(
+            subject,
+            html_body,
+            inline_images,
+            attachment_path=csv_path,
+            briefing_text=briefing_text,
+        )
         print(f"Email sent via SMTP to {EMAIL_TO}.")
         print("Also check your Gmail Sent folder (and Spam). Corporate mail may quarantine external mail.")
     elif running_on_actions:
