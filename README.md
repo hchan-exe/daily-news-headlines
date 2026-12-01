@@ -9,7 +9,9 @@ Bloomberg, Reuters, Financial Times, CNBC, Seeking Alpha, 華爾街見聞, 香�
 ## Features
 
 - Per-source headline limits, article thumbnails, and a logo fallback
-- Bloomberg: every story in the Most Popular list on [bloomberg.com/latest](https://www.bloomberg.com/latest) from the last 24 hours
+- Bloomberg: every story in the Most Popular list on [bloomberg.com/latest](https://www.bloomberg.com/latest) from the last 24 hours. The standfirst comes from RSS when the same URL is there, otherwise from an existing [archive.ph](https://archive.ph/) snapshot, then from a public reader proxy. New archive captures are not submitted.
+- Reuters: stories from the last 24 hours on the [US](https://www.reuters.com/markets/us/), [Asia](https://www.reuters.com/markets/asia/), and [Europe](https://www.reuters.com/markets/europe/) market sections
+- Email sending is paused (`SEND_EMAIL = False` in `Newsheadline.py`) so a run only writes the CSV
 - Title deduplication with fuzzy matching
 - CSV export with date-stamped filename
 - HTML email digest via **Gmail SMTP** (GitHub Actions / any machine) or **local Outlook** (Windows)

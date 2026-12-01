@@ -5,6 +5,7 @@ import mimetypes
 import os
 import re
 import smtplib
+import time
 import ssl
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
@@ -12,6 +13,7 @@ from email.mime.application import MIMEApplication
 from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import parsedate_to_datetime
 from io import BytesIO
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -29,10 +31,12 @@ except ImportError:
     OUTLOOK_AVAILABLE = False
 
 # --- Configuration ---
-MAX_TOTAL = 100
+MAX_TOTAL = 160
 DEDUP_SIMILAR_TITLES = True
 DEDUP_THRESHOLD = 0.75
 EMAIL_SUBJECT_PREFIX = "Daily News Headlines"
+# Pause delivery while the digest is being reviewed. The CSV is still written.
+SEND_EMAIL = False
 
 # Email: set EMAIL_USER + EMAIL_PASS (Gmail App Password) to send via SMTP.
 # Falls back to local Outlook on Windows when SMTP secrets are not set.
@@ -49,7 +53,7 @@ THUMB_FILE_PX = 112
 
 SOURCE_LIMITS = {
     "Bloomberg": 50,
-    "Reuters": 5,
+    "Reuters": 60,
     "Financial Times": 5,
     "Seeking Alpha": 3,
     "CNBC": 5,
@@ -88,6 +92,10 @@ BLOOMBERG_SUMMARY_FEEDS = (
     "https://feeds.bloomberg.com/industries/news.rss",
     "https://feeds.bloomberg.com/wealth/news.rss",
 )
+# Existing archive.ph snapshots only. Submitting new captures hits a captcha and rate limit.
+ARCHIVE_SUMMARY_LIMIT = 8
+# Public reader fallback when Bloomberg and archive.ph both have no text yet.
+READER_SUMMARY_LIMIT = 12
 
 BLOOMBERG_SKIP_TITLE_PATTERNS = (
     r"^Latest ",
@@ -389,6 +397,107 @@ def bloomberg_summary_index():
     return index
 
 
+def lookup_archive_snapshot(url):
+    """Redirect target of /newest/ when a real snapshot already exists."""
+    response = requests.get(
+        f"https://archive.ph/newest/{url}",
+        headers=headers,
+        timeout=20,
+        allow_redirects=False,
+    )
+    if response.status_code not in (301, 302, 303, 307, 308):
+        return ""
+    location = response.headers.get("Location") or ""
+    if location.startswith("/"):
+        location = "https://archive.ph" + location
+    if re.search(r"https://archive\.ph/\d{14}/", location):
+        return location
+    return ""
+
+
+def summary_from_archive_html(page_html, title):
+    soup = BeautifulSoup(page_html, "html.parser")
+    article = soup.find("article")
+    if not article:
+        return ""
+    title_key = normalize_title(title)
+    for element in article.find_all("div"):
+        if element.find("div"):
+            continue
+        text = " ".join(element.get_text(" ", strip=True).split())
+        if len(text) < 80 or len(text) > 450:
+            continue
+        if normalize_title(text) == title_key:
+            continue
+        return text
+    return ""
+
+
+def fetch_archive_summary(url, title):
+    snapshot = lookup_archive_snapshot(url)
+    if not snapshot:
+        return ""
+    response = requests.get(snapshot, headers=headers, timeout=30)
+    if response.status_code != 200 or "Are you a robot" in response.text[:500]:
+        return ""
+    return summary_from_archive_html(response.text, title)
+
+
+def summary_from_reader_text(markdown, title):
+    started = False
+    for line in markdown.splitlines():
+        line = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
+        line = line.replace("**", "").strip()
+        if "Takeaways" in line:
+            started = True
+            continue
+        if not started or len(line) < 80:
+            continue
+        if normalize_title(line) == normalize_title(title):
+            continue
+        return line[:500]
+    return ""
+
+
+def fetch_reader_summary(url, title):
+    response = requests.get(f"https://r.jina.ai/{url}", headers=headers, timeout=35)
+    if response.status_code != 200:
+        return ""
+    return summary_from_reader_text(response.text, title)
+
+
+def fill_bloomberg_summary(url, title, summary, budget):
+    """RSS first, then an existing archive.ph snapshot, then a reader proxy."""
+    if summary:
+        budget["rss"] += 1
+        return summary
+    if budget["archive_tries"] < ARCHIVE_SUMMARY_LIMIT and not budget["archive_off"]:
+        budget["archive_tries"] += 1
+        try:
+            text = fetch_archive_summary(url, title)
+        except Exception as exc:
+            budget["archive_off"] = True
+            print(f"Archive lookup stopped: {exc}")
+            text = ""
+        time.sleep(1)
+        if text:
+            budget["archive"] += 1
+            return text
+    if budget["reader_tries"] < READER_SUMMARY_LIMIT and not budget["reader_off"]:
+        budget["reader_tries"] += 1
+        try:
+            text = fetch_reader_summary(url, title)
+        except Exception as exc:
+            budget["reader_off"] = True
+            print(f"Reader lookup stopped: {exc}")
+            text = ""
+        if text:
+            budget["reader"] += 1
+            return text
+    budget["missing"] += 1
+    return ""
+
+
 def fetch_bloomberg_popular_stories():
     request_headers = dict(headers)
     request_headers["Accept"] = "application/json,text/plain,*/*"
@@ -431,6 +540,16 @@ def scrape_bloomberg(limit=None):
 
     summaries = bloomberg_summary_index()
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+    budget = {
+        "rss": 0,
+        "archive": 0,
+        "reader": 0,
+        "missing": 0,
+        "archive_tries": 0,
+        "reader_tries": 0,
+        "archive_off": False,
+        "reader_off": False,
+    }
     count = 0
     for story in stories:
         title = (story.get("headline") or "").strip()
@@ -440,16 +559,22 @@ def scrape_bloomberg(limit=None):
         published_at = parse_bloomberg_published_at(story.get("publishedAt") or "")
         if published_at is not None and published_at < cutoff:
             continue
+        summary = fill_bloomberg_summary(url, title, summaries.get(url, ""), budget)
         if add_result(
             "Bloomberg",
             title,
             url,
-            summary=summaries.get(url, ""),
+            summary=summary,
             image_url=bloomberg_thumbnail(story.get("thumbnailUrl") or ""),
         ):
             count += 1
         if count >= limit:
             break
+    print(
+        "Bloomberg summaries: "
+        f"rss={budget['rss']} archive={budget['archive']} "
+        f"reader={budget['reader']} missing={budget['missing']}"
+    )
     if count == 0:
         scrape_bloomberg_from_rss(min(limit, 10))
 
@@ -512,6 +637,98 @@ def _xml_image_url(node):
     return ""
 
 
+REUTERS_SECTIONS = (
+    ("US", "/markets/us/"),
+    ("Asia Pacific", "/markets/asia/"),
+    ("Europe", "/markets/europe/"),
+)
+
+
+def parse_news_datetime(value):
+    value = (value or "").strip()
+    if not value:
+        return None
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        try:
+            parsed = parsedate_to_datetime(value)
+        except (TypeError, ValueError, IndexError):
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def reuters_within_24h(published_at):
+    if published_at is None:
+        return False
+    return published_at >= datetime.now(timezone.utc) - timedelta(hours=24)
+
+
+def fetch_reuters_section_articles(section_id):
+    """The JSON feed behind reuters.com/markets/us, /asia, and /europe."""
+    query = json.dumps(
+        {
+            "website": "reuters",
+            "section_id": section_id,
+            "fetch_type": "collection_or_section",
+            "size": 40,
+            "offset": 0,
+            "arc-site": "reuters",
+        },
+        separators=(",", ":"),
+    )
+    url = (
+        "https://www.reuters.com/pf/api/v3/content/fetch/"
+        "articles-by-section-alias-or-id-v1?query="
+        + requests.utils.quote(query)
+        + "&_website=reuters"
+    )
+    request_headers = dict(headers)
+    request_headers["Accept"] = "application/json"
+    request_headers["Referer"] = "https://www.reuters.com" + section_id
+    response = requests.get(url, headers=request_headers, timeout=25)
+    response.raise_for_status()
+    payload = response.json()
+    return ((payload.get("result") or {}).get("articles")) or []
+
+
+def scrape_reuters_sections(limit):
+    count = 0
+    for label, section_id in REUTERS_SECTIONS:
+        articles = fetch_reuters_section_articles(section_id)
+        section_count = 0
+        for article in articles:
+            title = (article.get("title") or article.get("basic_headline") or "").strip()
+            url = (article.get("canonical_url") or "").strip()
+            if url.startswith("/"):
+                url = "https://www.reuters.com" + url
+            url = url.split("?")[0]
+            published_at = parse_news_datetime(
+                article.get("published_time") or article.get("display_time") or ""
+            )
+            if not title or not url or not reuters_within_24h(published_at):
+                continue
+            description = article.get("description") or ""
+            if isinstance(description, dict):
+                description = description.get("basic") or ""
+            thumbnail = article.get("thumbnail") or {}
+            image_url = thumbnail.get("url", "") if isinstance(thumbnail, dict) else ""
+            summary = f"{label}. {description.strip()}".strip()
+            if add_result("Reuters", title, url, summary=summary, image_url=image_url):
+                count += 1
+                section_count += 1
+            if count >= limit:
+                break
+        print(f"Reuters {label}: {section_count} from the last 24h")
+        if count >= limit:
+            break
+    return count
+
+
 def scrape_reuters_sitemap(limit):
     soup = fetch_soup(
         "https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml",
@@ -549,40 +766,56 @@ def scrape_reuters_sitemap(limit):
 
 
 def scrape_reuters_bing(limit):
-    """Sitemap is often blocked. Bing News still returns the article URL and a thumbnail."""
-    soup = fetch_soup(
-        "https://www.bing.com/news/search?q=site:reuters.com&format=rss",
-        parser="xml",
-    )
+    """Section pages are captcha-walled. Bing still lists each markets section."""
     count = 0
-    for item in soup.find_all("item"):
-        title = item.title.text.strip() if item.title else ""
-        title = re.sub(r"\s+-\s+Reuters$", "", title).strip()
-        bing_link = item.link.text.strip() if item.link else ""
-        article_url = extract_bing_news_url(bing_link)
-        if not title or "reuters.com" not in article_url:
-            continue
-        summary = strip_html(item.description.text if item.description else "")
-        if is_weak_summary(summary, title):
-            summary = ""
-        image_url = _xml_text(item, "Image")
-        if add_result("Reuters", title, article_url, summary=summary, image_url=image_url):
-            count += 1
+    for label, section_id in REUTERS_SECTIONS:
+        section_path = section_id.rstrip("/")
+        query = requests.utils.quote(f"site:reuters.com{section_path}")
+        soup = fetch_soup(
+            f"https://www.bing.com/news/search?format=rss&count=40&q={query}",
+            parser="xml",
+        )
+        section_count = 0
+        for item in soup.find_all("item"):
+            if count >= limit:
+                break
+            title = item.title.text.strip() if item.title else ""
+            title = re.sub(r"\s+-\s+Reuters$", "", title).strip()
+            article_url = extract_bing_news_url(item.link.text.strip() if item.link else "")
+            path = urlparse(article_url).path
+            if not title or not path.startswith(section_path):
+                continue
+            published_at = parse_news_datetime(item.pubDate.text if item.pubDate else "")
+            if not reuters_within_24h(published_at):
+                continue
+            summary = strip_html(item.description.text if item.description else "")
+            if is_weak_summary(summary, title):
+                summary = ""
+            summary = f"{label}. {summary}".strip()
+            image_url = _xml_text(item, "Image")
+            if add_result("Reuters", title, article_url, summary=summary, image_url=image_url):
+                count += 1
+                section_count += 1
+        print(f"Reuters {label}: {section_count} from the last 24h")
         if count >= limit:
             break
     return count
 
 
 def scrape_reuters(limit=None):
-    """Reuters blocks its homepage. Prefer the news sitemap, then Bing News."""
+    """US, Asia, and Europe market sections, stories published in the last 24 hours."""
     limit = limit or SOURCE_LIMITS["Reuters"]
     try:
-        count = scrape_reuters_sitemap(limit)
+        count = scrape_reuters_sections(limit)
         if count:
             return
     except Exception as exc:
-        print(f"Reuters sitemap skipped: {exc}")
-    scrape_reuters_bing(limit)
+        print(f"Reuters section API skipped: {exc}")
+    try:
+        scrape_reuters_bing(limit)
+    except Exception as exc:
+        print(f"Reuters section news skipped: {exc}")
+        scrape_reuters_sitemap(limit)
 
 
 def scrape_financial_times(limit=None):
@@ -1073,8 +1306,8 @@ subject = f"{EMAIL_SUBJECT_PREFIX} - {today}"
 inline_images = collect_inline_images(articles)
 html_body = build_digest_email(articles, today, inline_images)
 running_on_actions = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
-if os.environ.get("SKIP_EMAIL", "").strip().lower() in {"1", "true", "yes"}:
-    print("SKIP_EMAIL set; CSV saved and email not sent.")
+if not SEND_EMAIL or os.environ.get("SKIP_EMAIL", "").strip().lower() in {"1", "true", "yes"}:
+    print("Email sending is paused. CSV saved; nothing was sent.")
     raise SystemExit(0)
 
 try:
