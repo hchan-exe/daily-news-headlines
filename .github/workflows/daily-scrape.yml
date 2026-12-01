@@ -1,8 +1,12 @@
 name: Daily news scrape
 
+# GitHub turns this schedule off after 60 days with no commit on the repo.
+# A push turns it back on. If Actions still shows the workflow as disabled,
+# open Actions → Daily news scrape → Enable workflow.
+
 on:
   schedule:
-    # 00:00 UTC = 08:00 Hong Kong time
+    # 00:00 UTC = 08:00 Hong Kong time. GitHub may start the job later than the cron.
     - cron: "0 0 * * *"
   workflow_dispatch:
 

@@ -8,7 +8,8 @@ Bloomberg, Reuters, Financial Times, CNBC, Seeking Alpha, 華爾街見聞, 香�
 
 ## Features
 
-- Per-source headline limits and logo branding
+- Per-source headline limits, article thumbnails, and a logo fallback
+- Bloomberg: every story in the Most Popular list on [bloomberg.com/latest](https://www.bloomberg.com/latest) from the last 24 hours
 - Title deduplication with fuzzy matching
 - CSV export with date-stamped filename
 - HTML email digest via **Gmail SMTP** (GitHub Actions / any machine) or **local Outlook** (Windows)
@@ -23,13 +24,6 @@ Bloomberg, Reuters, Financial Times, CNBC, Seeking Alpha, 華爾街見聞, 香�
 
 ```bash
 pip install -r requirements.txt
-```
-
-Optional — for Bloomberg pages that require JavaScript rendering:
-
-```bash
-pip install playwright
-playwright install chromium
 ```
 
 Optional — local Outlook on Windows:
@@ -86,6 +80,8 @@ In the repo: **Settings → Secrets and variables → Actions → New repository
 - **Manual:** Actions → **Daily news scrape** → **Run workflow**
 
 If the run fails, open the job log. A CSV artifact is also uploaded when available.
+
+GitHub disables scheduled workflows after 60 days without a commit. The last pause (mid-November 2026) was that inactivity switch, not a scraper crash. Any push re-enables the schedule. If the workflow still shows as disabled, open **Actions → Daily news scrape → Enable workflow**.
 
 ## Note
 

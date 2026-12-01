@@ -6,7 +6,7 @@ import os
 import re
 import smtplib
 import ssl
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from email.mime.application import MIMEApplication
 from email.mime.image import MIMEImage
@@ -29,11 +29,10 @@ except ImportError:
     OUTLOOK_AVAILABLE = False
 
 # --- Configuration ---
-MAX_TOTAL = 30
+MAX_TOTAL = 100
 DEDUP_SIMILAR_TITLES = True
 DEDUP_THRESHOLD = 0.75
 EMAIL_SUBJECT_PREFIX = "Daily News Headlines"
-TRY_PLAYWRIGHT_FOR_BLOOMBERG = True
 
 # Email: set EMAIL_USER + EMAIL_PASS (Gmail App Password) to send via SMTP.
 # Falls back to local Outlook on Windows when SMTP secrets are not set.
@@ -49,7 +48,7 @@ THUMB_DISPLAY_PX = 56
 THUMB_FILE_PX = 112
 
 SOURCE_LIMITS = {
-    "Bloomberg": 4,
+    "Bloomberg": 50,
     "Reuters": 5,
     "Financial Times": 5,
     "Seeking Alpha": 3,
@@ -75,9 +74,19 @@ SOURCE_LOGO_SPECS = {
     "信報財經": ("hkej.png", "信報財經", "#8B0000", "#FFFFFF"),
 }
 
-BLOOMBERG_PAGE_URLS = (
-    "https://www.bloomberg.com/markets",
-    "https://www.bloomberg.com/",
+# Same request the Most Popular tab on /latest makes. maxAge is 24 hours in ms.
+BLOOMBERG_POPULAR_URL = (
+    "https://personalization.bloomberg.com/popular/resources"
+    "?minAge=0&maxAge=86400000&limit=50&facets=Story%7CAll"
+)
+BLOOMBERG_LATEST_URL = "https://www.bloomberg.com/latest"
+BLOOMBERG_SUMMARY_FEEDS = (
+    "https://feeds.bloomberg.com/markets/news.rss",
+    "https://feeds.bloomberg.com/economics/news.rss",
+    "https://feeds.bloomberg.com/politics/news.rss",
+    "https://feeds.bloomberg.com/technology/news.rss",
+    "https://feeds.bloomberg.com/industries/news.rss",
+    "https://feeds.bloomberg.com/wealth/news.rss",
 )
 
 BLOOMBERG_SKIP_TITLE_PATTERNS = (
@@ -301,37 +310,6 @@ def strip_html(text):
     return BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
 
 
-def extract_story_image(story):
-    for key in ("image", "thumbnail", "ledeImage"):
-        value = story.get(key)
-        if isinstance(value, dict):
-            url = value.get("url") or value.get("src") or ""
-            if url:
-                return url
-        elif isinstance(value, str) and value:
-            return value
-    return ""
-
-
-def extract_story_summary(story):
-    for key in ("summary", "abstract", "dek", "subheadline"):
-        value = story.get(key) or ""
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
-
-
-def extract_story_url(story):
-    url = story.get("longURL") or story.get("url") or story.get("link") or ""
-    if url.startswith("/"):
-        url = "https://www.bloomberg.com" + url
-    return url.split("?")[0]
-
-
-def extract_story_title(story):
-    return (story.get("headline") or story.get("title") or "").strip()
-
-
 def should_skip_bloomberg_item(title, url):
     for pattern in BLOOMBERG_SKIP_TITLE_PATTERNS:
         if re.search(pattern, title, re.IGNORECASE):
@@ -348,158 +326,38 @@ def normalize_bloomberg_url(url):
     return url.split("?")[0]
 
 
-def extract_headline_text(element):
-    if not element:
-        return ""
-    headline = element.select_one("[data-component='headline']")
-    if headline:
-        return headline.get_text(strip=True)
-    return element.get_text(strip=True)
-
-
-def parse_bloomberg_lede_html(page_html):
-    soup = BeautifulSoup(page_html, "html.parser")
-    lede = soup.select_one(
-        "section#lede, section[data-canonical='lede'], [data-component='LineupContentLede']"
+def bloomberg_thumbnail(image_url):
+    """Use a small JPEG rendition. The original -1x-1 file is often 150KB+."""
+    image_url = (image_url or "").strip()
+    if image_url.startswith("//"):
+        image_url = "https:" + image_url
+    return re.sub(
+        r"/-1x-1\.(?:jpg|jpeg|png|webp)(?:\?.*)?$",
+        "/240x160.jpg",
+        image_url,
+        flags=re.IGNORECASE,
     )
-    if not lede:
-        return []
-
-    articles = []
-    seen_urls = set()
-
-    primary = lede.select_one("[data-testid='primary-story']")
-    if primary:
-        link = primary.select_one("a[data-component='story-link']")
-        if link:
-            url = normalize_bloomberg_url(link.get("href", ""))
-            title = extract_headline_text(link)
-            summary_el = link.select_one("[data-component='summary']")
-            img_el = primary.select_one("img[data-component='image']")
-            if title and url and url not in seen_urls:
-                seen_urls.add(url)
-                articles.append(
-                    {
-                        "title": title,
-                        "url": url,
-                        "summary": summary_el.get_text(strip=True) if summary_el else "",
-                        "image_url": img_el.get("src", "") if img_el else "",
-                    }
-                )
-
-    for link in lede.select("[data-testid='secondary-stories'] a[data-component='story-link']"):
-        url = normalize_bloomberg_url(link.get("href", ""))
-        title = extract_headline_text(link)
-        if not title or not url or url in seen_urls:
-            continue
-        seen_urls.add(url)
-        articles.append({"title": title, "url": url, "summary": "", "image_url": ""})
-
-    return articles
 
 
-def parse_bloomberg_lede_next_data(page_html):
-    soup = BeautifulSoup(page_html, "html.parser")
-    script = soup.find("script", id="__NEXT_DATA__")
-    if not script or not script.string:
-        return []
-
-    data = json.loads(script.string)
-    modules = data.get("props", {}).get("pageProps", {}).get("initialState", {}).get("modulesById", {})
-    for module in modules.values():
-        is_lede = (
-            module.get("canonical") == "lede"
-            or module.get("provenance") == "canonical"
-            or (module.get("meta") or {}).get("canonical") == "lede"
-            or (module.get("meta") or {}).get("trackingTitle") == "Lede"
-        )
-        stories = module.get("stories") or []
-        if not is_lede or not stories:
-            continue
-        articles = []
-        for story in stories:
-            title = extract_story_title(story)
-            url = extract_story_url(story)
-            if not title or not url:
-                continue
-            articles.append(
-                {
-                    "title": title,
-                    "url": url,
-                    "summary": extract_story_summary(story),
-                    "image_url": extract_story_image(story),
-                }
-            )
-        if articles:
-            return articles
-    return []
-
-
-def parse_bloomberg_lede(page_html):
-    articles = parse_bloomberg_lede_html(page_html)
-    if articles:
-        return articles
-    return parse_bloomberg_lede_next_data(page_html)
-
-
-def _fetch_bloomberg_with_playwright(headless):
-    from playwright.sync_api import sync_playwright
-
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(
-            headless=headless,
-            args=["--disable-blink-features=AutomationControlled"],
-        )
-        context = browser.new_context(
-            user_agent=headers["User-Agent"],
-            locale="en-US",
-            viewport={"width": 1920, "height": 1080},
-        )
-        page = context.new_page()
-        page.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
-        )
-        for page_url in BLOOMBERG_PAGE_URLS:
-            page.goto(page_url, wait_until="domcontentloaded", timeout=90000)
-            try:
-                page.wait_for_selector(
-                    "section#lede, [data-component='LineupContentLede']",
-                    timeout=15000,
-                )
-            except Exception:
-                page.wait_for_timeout(8000)
-            html = page.content()
-            if "Are you a robot" not in html and parse_bloomberg_lede(html):
-                browser.close()
-                return html
-        html = page.content()
-        browser.close()
-        if "Are you a robot" in html:
-            return None
-        return html
-
-
-def fetch_bloomberg_homepage_html():
-    if not TRY_PLAYWRIGHT_FOR_BLOOMBERG:
+def parse_bloomberg_published_at(value):
+    value = (value or "").strip()
+    if not value:
         return None
-    try:
-        html = _fetch_bloomberg_with_playwright(headless=True)
-        if html:
-            return html
-        return _fetch_bloomberg_with_playwright(headless=False)
-    except Exception:
-        return None
+    for fmt in ("%b %d, %Y %I:%M:%S %p UTC", "%Y-%m-%dT%H:%M:%S%z"):
+        try:
+            parsed = datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    return None
 
 
 def collect_bloomberg_rss_items():
-    feeds = (
-        "https://feeds.bloomberg.com/markets/news.rss",
-        "https://feeds.bloomberg.com/economics/news.rss",
-        "https://feeds.bloomberg.com/politics/news.rss",
-    )
     items = []
     seen_urls = set()
-    for feed_url in feeds:
+    for feed_url in BLOOMBERG_SUMMARY_FEEDS:
         try:
             soup = fetch_soup(feed_url, parser="xml")
         except Exception as exc:
@@ -520,8 +378,32 @@ def collect_bloomberg_rss_items():
     return items
 
 
+def bloomberg_summary_index():
+    """RSS has no photos, but it does have the standfirst for many of the same URLs."""
+    index = {}
+    for item in collect_bloomberg_rss_items():
+        url = normalize_bloomberg_url(item["url"])
+        summary = strip_html(item.get("summary", ""))
+        if url and summary:
+            index[url] = summary
+    return index
+
+
+def fetch_bloomberg_popular_stories():
+    request_headers = dict(headers)
+    request_headers["Accept"] = "application/json,text/plain,*/*"
+    request_headers["Referer"] = BLOOMBERG_LATEST_URL
+    response = requests.get(BLOOMBERG_POPULAR_URL, headers=request_headers, timeout=30)
+    response.raise_for_status()
+    payload = response.json()
+    stories = payload.get("Story|All") or []
+    if not isinstance(stories, list):
+        return []
+    return stories
+
+
 def scrape_bloomberg_from_rss(limit):
-    """Fallback: top headlines from Bloomberg RSS feeds (markets first)."""
+    """Fallback when the Most Popular API is unavailable."""
     items = collect_bloomberg_rss_items()
     count = 0
     for item in items:
@@ -538,27 +420,38 @@ def scrape_bloomberg_from_rss(limit):
 
 
 def scrape_bloomberg(limit=None):
-    """Scrape Bloomberg homepage lede when possible; otherwise use RSS."""
+    """Most Popular on bloomberg.com/latest, every story published in the last 24 hours."""
     limit = limit or SOURCE_LIMITS["Bloomberg"]
+    try:
+        stories = fetch_bloomberg_popular_stories()
+    except Exception as exc:
+        print(f"Bloomberg popular API skipped: {exc}")
+        scrape_bloomberg_from_rss(min(limit, 10))
+        return
 
-    if TRY_PLAYWRIGHT_FOR_BLOOMBERG:
-        homepage_html = fetch_bloomberg_homepage_html()
-        if homepage_html:
-            articles = parse_bloomberg_lede(homepage_html)
-            count = 0
-            for article in articles[:limit]:
-                if add_result(
-                    "Bloomberg",
-                    article["title"],
-                    article["url"],
-                    summary=article.get("summary", ""),
-                    image_url=article.get("image_url", ""),
-                ):
-                    count += 1
-            if count:
-                return
-
-    scrape_bloomberg_from_rss(limit)
+    summaries = bloomberg_summary_index()
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+    count = 0
+    for story in stories:
+        title = (story.get("headline") or "").strip()
+        url = normalize_bloomberg_url(story.get("url") or "")
+        if not title or not url or should_skip_bloomberg_item(title, url):
+            continue
+        published_at = parse_bloomberg_published_at(story.get("publishedAt") or "")
+        if published_at is not None and published_at < cutoff:
+            continue
+        if add_result(
+            "Bloomberg",
+            title,
+            url,
+            summary=summaries.get(url, ""),
+            image_url=bloomberg_thumbnail(story.get("thumbnailUrl") or ""),
+        ):
+            count += 1
+        if count >= limit:
+            break
+    if count == 0:
+        scrape_bloomberg_from_rss(min(limit, 10))
 
 
 def enrich_article_metadata(article):
@@ -582,19 +475,44 @@ def enrich_article_metadata(article):
     return article
 
 
+def _xml_local_name(tag):
+    return (tag or "").split(":")[-1].lower()
+
+
 def _xml_text(node, *tag_names):
     if node is None:
         return ""
+    wanted = {_xml_local_name(name) for name in tag_names}
     for name in tag_names:
         element = node.find(name)
         if element and element.get_text(strip=True):
             return element.get_text(strip=True)
+    for element in node.find_all(True):
+        if _xml_local_name(element.name) in wanted and element.get_text(strip=True):
+            return element.get_text(strip=True)
     return ""
 
 
-def scrape_reuters(limit=None):
-    """Reuters blocks its homepage. The public news sitemap still returns headlines."""
-    limit = limit or SOURCE_LIMITS["Reuters"]
+def _xml_image_url(node):
+    """Sitemap image tags are namespaced, so a plain find('image:loc') misses them."""
+    if node is None:
+        return ""
+    for element in node.find_all(True):
+        local = _xml_local_name(element.name)
+        parent = _xml_local_name(getattr(element.parent, "name", ""))
+        if local in {"loc", "url", "thumbnail"} and "image" in (
+            (element.name or "").lower(),
+            parent,
+        ):
+            text = element.get("url") or element.get_text(strip=True)
+            if text.startswith("http"):
+                return text
+        if local in {"content", "thumbnail"} and element.get("url", "").startswith("http"):
+            return element["url"]
+    return ""
+
+
+def scrape_reuters_sitemap(limit):
     soup = fetch_soup(
         "https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml",
         parser="xml",
@@ -604,7 +522,11 @@ def scrape_reuters(limit=None):
 
     ranked = []
     for node in soup.find_all("url"):
-        url = _xml_text(node, "loc")
+        url = ""
+        for element in node.find_all(True):
+            if _xml_local_name(element.name) == "loc" and element.parent == node:
+                url = element.get_text(strip=True)
+                break
         if not url.startswith("https://www.reuters.com/"):
             continue
         path = url.replace("https://www.reuters.com", "", 1)
@@ -618,38 +540,69 @@ def scrape_reuters(limit=None):
     count = 0
     for _rank, url, node in sorted(ranked, key=lambda row: row[0]):
         title = _xml_text(node, "news:title", "title")
-        image_url = _xml_text(node, "image:loc")
+        image_url = _xml_image_url(node)
         if add_result("Reuters", title, url, image_url=image_url):
             count += 1
         if count >= limit:
             break
+    return count
+
+
+def scrape_reuters_bing(limit):
+    """Sitemap is often blocked. Bing News still returns the article URL and a thumbnail."""
+    soup = fetch_soup(
+        "https://www.bing.com/news/search?q=site:reuters.com&format=rss",
+        parser="xml",
+    )
+    count = 0
+    for item in soup.find_all("item"):
+        title = item.title.text.strip() if item.title else ""
+        title = re.sub(r"\s+-\s+Reuters$", "", title).strip()
+        bing_link = item.link.text.strip() if item.link else ""
+        article_url = extract_bing_news_url(bing_link)
+        if not title or "reuters.com" not in article_url:
+            continue
+        summary = strip_html(item.description.text if item.description else "")
+        if is_weak_summary(summary, title):
+            summary = ""
+        image_url = _xml_text(item, "Image")
+        if add_result("Reuters", title, article_url, summary=summary, image_url=image_url):
+            count += 1
+        if count >= limit:
+            break
+    return count
+
+
+def scrape_reuters(limit=None):
+    """Reuters blocks its homepage. Prefer the news sitemap, then Bing News."""
+    limit = limit or SOURCE_LIMITS["Reuters"]
+    try:
+        count = scrape_reuters_sitemap(limit)
+        if count:
+            return
+    except Exception as exc:
+        print(f"Reuters sitemap skipped: {exc}")
+    scrape_reuters_bing(limit)
 
 
 def scrape_financial_times(limit=None):
+    """Homepage returns 403 from most networks. The RSS feed includes a thumbnail."""
     limit = limit or SOURCE_LIMITS["Financial Times"]
-    soup = fetch_soup("https://www.ft.com/")
+    soup = fetch_soup("https://www.ft.com/rss/home", parser="xml")
     count = 0
-    local_seen = set()
-    for element in soup.select("[data-trackable='heading'], a[href*='/content/']"):
-        link = element if element.name == "a" else element.find_parent("a") or element.find("a")
-        if not link:
+    for item in soup.find_all("item"):
+        title = item.title.text.strip() if item.title else ""
+        url = (item.link.text.strip() if item.link else "").split("?")[0]
+        if not title or "/content/" not in url:
             continue
-        title = link.get_text(strip=True)
-        url = link.get("href", "")
-        if not title or not url or title in local_seen:
-            continue
-        if "/content/" not in url:
-            continue
-        local_seen.add(title)
-        if url.startswith("/"):
-            url = "https://www.ft.com" + url.split("?")[0]
-        article = enrich_article_metadata({"url": url, "summary": "", "image_url": ""})
+        summary = strip_html(item.description.text if item.description else "")
+        image_url = _xml_image_url(item)
         if add_result(
             "Financial Times",
             title,
             url,
-            summary=article.get("summary", ""),
-            image_url=article.get("image_url", ""),
+            summary=summary,
+            image_url=image_url,
         ):
             count += 1
         if count >= limit:
@@ -804,16 +757,47 @@ def scrape_hkej(limit=None):
             break
 
 
-def load_image_bytes(image_ref):
+def looks_like_image(raw):
+    if not raw or len(raw) < 16:
+        return False
+    return (
+        raw.startswith(b"\xff\xd8")
+        or raw.startswith(b"\x89PNG\r\n\x1a\n")
+        or raw.startswith(b"GIF87a")
+        or raw.startswith(b"GIF89a")
+        or (raw.startswith(b"RIFF") and raw[8:12] == b"WEBP")
+        or raw[4:8] == b"ftyp"
+    )
+
+
+def request_referer(page_url):
+    """Origin only. A full article URL can contain characters HTTP headers cannot send."""
+    parsed = urlparse(page_url or "")
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}/"
+    return ""
+
+
+def load_image_bytes(image_ref, referer=""):
     if not image_ref:
         return b""
     if is_remote_image_url(image_ref):
+        request_headers = dict(headers)
+        request_headers["Accept"] = "image/jpeg,image/png,image/webp,image/apng,image/*;q=0.8"
+        safe_referer = request_referer(referer)
+        if safe_referer:
+            request_headers["Referer"] = safe_referer
         try:
-            response = requests.get(image_ref, headers=headers, timeout=12)
-            if response.status_code == 200 and response.content:
-                return response.content
+            response = requests.get(image_ref, headers=request_headers, timeout=15)
         except Exception:
             return b""
+        content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+        if response.status_code != 200 or not response.content:
+            return b""
+        if content_type.startswith("text/") or content_type in {"application/json", "application/xml"}:
+            return b""
+        if content_type.startswith("image/") or looks_like_image(response.content):
+            return response.content
         return b""
     if os.path.isfile(image_ref):
         with open(image_ref, "rb") as handle:
@@ -828,7 +812,11 @@ def make_thumbnail(raw_bytes):
     except ImportError:
         return raw_bytes, "png"
 
-    image = Image.open(BytesIO(raw_bytes))
+    try:
+        image = Image.open(BytesIO(raw_bytes))
+        image.load()
+    except Exception:
+        return b"", "jpeg"
     image = image.convert("RGB")
     width, height = image.size
     side = min(width, height)
@@ -845,31 +833,45 @@ def collect_inline_images(articles):
     """Attach thumbs as cid: parts. Data-URI and remote src are blocked on mobile mail."""
     cache = {}
     inline = []
+    photo_count = 0
+    logo_count = 0
     for index, article in enumerate(articles):
-        candidates = []
         image_url = (article.get("image_url") or "").strip()
+        logo = DEFAULT_IMAGES.get(article.get("source", ""), "")
+        candidates = []
         if image_url:
             candidates.append(image_url)
-        logo = DEFAULT_IMAGES.get(article.get("source", ""), "")
         if logo and logo not in candidates:
             candidates.append(logo)
 
         thumb = b""
         subtype = "jpeg"
+        used_photo = False
         for candidate in candidates:
-            if candidate not in cache:
-                cache[candidate] = load_image_bytes(candidate)
-            raw = cache[candidate]
+            cache_key = (candidate, article.get("url", "") if is_remote_image_url(candidate) else "")
+            if cache_key not in cache:
+                referer = article.get("url", "") if is_remote_image_url(candidate) else ""
+                cache[cache_key] = load_image_bytes(candidate, referer=referer)
+            raw = cache[cache_key]
             if not raw:
                 continue
             thumb, subtype = make_thumbnail(raw)
             if thumb:
+                used_photo = candidate == image_url and is_remote_image_url(candidate)
                 break
         if not thumb:
             inline.append(None)
             continue
+        if used_photo:
+            photo_count += 1
+        else:
+            logo_count += 1
         cid = f"thumb{index}"
         inline.append((cid, thumb, subtype))
+    print(
+        f"Inline thumbnails: {photo_count} article images, "
+        f"{logo_count} logos, {len(articles) - photo_count - logo_count} missing"
+    )
     return inline
 
 
@@ -1070,8 +1072,10 @@ use_smtp = bool(EMAIL_USER and EMAIL_PASS)
 subject = f"{EMAIL_SUBJECT_PREFIX} - {today}"
 inline_images = collect_inline_images(articles)
 html_body = build_digest_email(articles, today, inline_images)
-print(f"Inline thumbnails: {sum(1 for image in inline_images if image)}/{len(articles)}")
 running_on_actions = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
+if os.environ.get("SKIP_EMAIL", "").strip().lower() in {"1", "true", "yes"}:
+    print("SKIP_EMAIL set; CSV saved and email not sent.")
+    raise SystemExit(0)
 
 try:
     if use_smtp:
