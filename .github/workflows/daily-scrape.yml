@@ -60,36 +60,58 @@ jobs:
           base = os.environ["VECTIS_BASE_URL"].strip().rstrip("/")
           key = os.environ.get("DEEPSEEK_API_KEY", "")
           parsed = urllib.parse.urlparse(base)
-          print(f"VECTIS host: {parsed.scheme}://{parsed.netloc}{parsed.path}")
-          endpoints = [f"{base}/chat/completions"]
+          print(f"VECTIS host path ends with /v1: {parsed.path.rstrip('/').endswith('/v1')}")
+          headers = {
+              "Authorization": f"Bearer {key}",
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+              "User-Agent": "daily-news-headlines-probe/1.0",
+          }
+          model_urls = [f"{base}/models"]
           if not parsed.path.rstrip("/").endswith("/v1"):
-              endpoints.append(f"{base}/v1/chat/completions")
-          payload = json.dumps({
-              "model": "deepseek-v4-pro",
-              "max_tokens": 16,
-              "messages": [{"role": "user", "content": "ping"}],
-              "reasoning_effort": "high",
-          }).encode()
-          for endpoint in endpoints:
-              req = urllib.request.Request(
-                  endpoint,
-                  data=payload,
-                  headers={
-                      "Authorization": f"Bearer {key}",
-                      "Content-Type": "application/json",
-                      "Accept": "application/json",
-                      "User-Agent": "daily-news-headlines-probe/1.0",
-                  },
-                  method="POST",
-              )
+              model_urls.append(f"{base}/v1/models")
+          for url in model_urls:
+              req = urllib.request.Request(url, headers=headers, method="GET")
               try:
                   with urllib.request.urlopen(req, timeout=45) as resp:
-                      body = resp.read(200).decode("utf-8", "replace")
-                      print(f"Probe OK {resp.status} {endpoint} body={body[:120]!r}")
+                      data = json.loads(resp.read().decode("utf-8", "replace"))
+                  ids = [m.get("id") for m in (data.get("data") or []) if isinstance(m, dict)]
+                  deepseekish = [i for i in ids if i and "deepseek" in i.lower()]
+                  print(f"Models OK via {url.split(parsed.netloc,1)[-1]}: total={len(ids)}")
+                  print("DeepSeek-like models: " + (", ".join(deepseekish[:40]) or "(none)"))
+                  if not deepseekish:
+                      print("Sample models: " + ", ".join(ids[:25]))
               except Exception as exc:
                   detail = getattr(exc, "read", lambda: b"")()
-                  text = detail.decode("utf-8", "replace")[:160] if detail else str(exc)
-                  print(f"Probe FAIL {endpoint} -> {text}")
+                  text = detail.decode("utf-8", "replace")[:200] if detail else str(exc)
+                  print(f"Models FAIL {url.split(parsed.netloc,1)[-1]} -> {text}")
+          candidates = [
+              "deepseek-v4-pro",
+              "deepseek-v4-flash",
+              "deepseek-flash",
+              "deepseek-reasoner",
+              "deepseek-chat",
+              "deepseek/deepseek-v4-pro",
+              "DeepSeek-V4-Pro",
+          ]
+          chat = f"{base}/chat/completions"
+          if not parsed.path.rstrip("/").endswith("/v1"):
+              chat = f"{base}/v1/chat/completions"
+          for model in candidates:
+              payload = json.dumps({
+                  "model": model,
+                  "max_tokens": 8,
+                  "messages": [{"role": "user", "content": "ping"}],
+              }).encode()
+              req = urllib.request.Request(chat, data=payload, headers=headers, method="POST")
+              try:
+                  with urllib.request.urlopen(req, timeout=45) as resp:
+                      print(f"Chat OK model={model} status={resp.status}")
+                      break
+              except Exception as exc:
+                  detail = getattr(exc, "read", lambda: b"")()
+                  text = detail.decode("utf-8", "replace")[:140] if detail else str(exc)
+                  print(f"Chat FAIL model={model} -> {text}")
           PY
           fi
 
