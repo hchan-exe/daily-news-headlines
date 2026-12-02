@@ -60,18 +60,22 @@ LLM_BRIEFING_MAX_HEADLINES = int(os.environ.get("LLM_BRIEFING_MAX_HEADLINES", "5
 LLM_BRIEFING_RETRIES = int(os.environ.get("LLM_BRIEFING_RETRIES", "1"))
 LLM_STREAM = os.environ.get("LLM_STREAM", "1").strip().lower() not in {"0", "false", "no"}
 # Trafilatura body excerpts for grounding (char budgets keep token cost bounded).
-TRAFILATURA_MAX_ARTICLES = int(os.environ.get("TRAFILATURA_MAX_ARTICLES", "18"))
-TRAFILATURA_CHARS_PER_ARTICLE = int(os.environ.get("TRAFILATURA_CHARS_PER_ARTICLE", "700"))
-TRAFILATURA_TOTAL_CHARS = int(os.environ.get("TRAFILATURA_TOTAL_CHARS", "10000"))
+TRAFILATURA_MAX_ARTICLES = int(os.environ.get("TRAFILATURA_MAX_ARTICLES", "22"))
+TRAFILATURA_CHARS_PER_ARTICLE = int(os.environ.get("TRAFILATURA_CHARS_PER_ARTICLE", "900"))
+TRAFILATURA_TOTAL_CHARS = int(os.environ.get("TRAFILATURA_TOTAL_CHARS", "14000"))
+# Prefer archive.ph / r.jina.ai for paywalled Bloomberg bodies when direct fetch fails.
+BLOOMBERG_BODY_ARCHIVE_LIMIT = int(os.environ.get("BLOOMBERG_BODY_ARCHIVE_LIMIT", "12"))
+BLOOMBERG_BODY_READER_LIMIT = int(os.environ.get("BLOOMBERG_BODY_READER_LIMIT", "12"))
 # Resume same-day scrape/briefing from .run_cache/ instead of starting over.
 RESUME = os.environ.get("RESUME", "1").strip().lower() not in {"0", "false", "no"}
 FORCE_RESCRAPE = os.environ.get("FORCE_RESCRAPE", "").strip().lower() in {"1", "true", "yes"}
 FORCE_BRIEFING = os.environ.get("FORCE_BRIEFING", "").strip().lower() in {"1", "true", "yes"}
+FORCE_BODIES = os.environ.get("FORCE_BODIES", "").strip().lower() in {"1", "true", "yes"}
 
 # Edit this prompt to change how the 24h summary & commentary is written.
 # Prefer Trafilatura body excerpts when present; otherwise RSS/meta summaries + headlines.
 BRIEFING_SYSTEM_PROMPT = (
-    "You are a senior institutional global macro and financial markets analyst. "
+    "You are a senior institutional global macro hedge fund and financial markets analyst. "
     "Use supplied news content as the sole factual evidence. "
     "Prioritize full article text over RSS summaries and headlines. "
     "Never fabricate facts or assume unread article content. "
@@ -97,31 +101,33 @@ NEWS PROCESSING:
 OUTPUT FORMAT:
 
 Market Snapshot:
-- Up to 4 bullets covering dominant market themes and reported cross-asset moves.
+- Up to 5 bullets covering major market markets performance (1D, MTD, YTD chg%), dominant market themes / trends and cross-asset moves (e.g., equity indicies, sector indicies, fixed income, VIX, commoditity, rates and FX etc.).
 
 Priority Developments:
-- Up to 8 developments ranked by investment significance.
+- Up to 10 developments ranked by investment significance.
 - Use the following format:
 
 1. [High/Medium] [Region] Theme
-   - Facts: Concise factual summary. (Sources: outlet and article ID)
+   - Concise summary, using ASD-STE 100 writing style. (Sources: outlet and article ID)
    - Implication: Independent analysis of why it matters, potential market transmission and exposed assets or sectors.
 
 Regional Updates:
 - United States
-- Europe
+- China/Hong Kong
 - Asia
+- Europe
 - Other / Emerging Markets
-- Up to 3 additional material developments per region.
+- Up to 5 additional material developments per region.
 - Use separate Facts and Implication sub-bullets where meaningful.
 - Omit empty sections and previously covered stories.
 
 Risks & Catalysts:
-- Up to 3 upcoming events or unresolved risks identified in the source material.
+- Up to 5 upcoming events or unresolved risks identified in the source material.
 - Explain their potential investment relevance separately from reported facts.
+- Identify any market consensus expectations / narrative formed or implied by the source material.
 
 ANALYTICAL RULES:
-- Focus on changes in growth, inflation, policy expectations, liquidity, earnings, valuations and risk premia.
+- Focus on changes in growth, inflation, policy expectations, liquidity, earnings, valuations, market sentiment and risk premia.
 - Identify potential first- and second-order effects where meaningful.
 - Distinguish observed market reactions from expected or conditional effects.
 - Do not assume causality, consensus expectations or what is priced in without evidence.
@@ -183,12 +189,13 @@ THUMB_FILE_PX = 112
 SOURCE_LIMITS = {
     "Bloomberg": 50,
     "Reuters": 60,
-    "Financial Times": 5,
-    "Seeking Alpha": 5,
-    "CNBC": 5,
+    "Financial Times": 10,
+    "Seeking Alpha": 10,
+    "CNBC": 10,
+    "Yahoo Finance": 15,
     "華爾街見聞": 10,
-    "香港經濟日報": 5,
-    "信報財經": 5,
+    "香港經濟日報": 10,
+    "信報財經": 10,
 }
 
 LOGOS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logos")
@@ -202,6 +209,7 @@ SOURCE_LOGO_SPECS = {
     "Financial Times": ("financial_times.png", "Financial Times", "#FFF1E5", "#333333"),
     "CNBC": ("cnbc.png", "CNBC", "#005594", "#FFFFFF"),
     "Seeking Alpha": ("seeking_alpha.png", "Seeking Alpha", "#FF7200", "#FFFFFF"),
+    "Yahoo Finance": ("yahoo_finance.png", "Yahoo Finance", "#6001D2", "#FFFFFF"),
     "華爾街見聞": ("wallstreetcn.png", "华尔街见闻", "#C41E3A", "#FFFFFF"),
     "香港經濟日報": ("hket.png", "香港經濟日報", "#003366", "#FFFFFF"),
     "信報財經": ("hkej.png", "信報財經", "#8B0000", "#FFFFFF"),
@@ -693,6 +701,91 @@ def fetch_reader_summary(url, title):
     if response.status_code != 200:
         return ""
     return summary_from_reader_text(response.text, title)
+
+
+def _clean_body_text(text):
+    return re.sub(r"\s+", " ", (text or "")).strip()
+
+
+def body_from_archive_html(page_html, title=""):
+    """Longer body extract from an archive.ph snapshot page."""
+    try:
+        import trafilatura
+
+        text = trafilatura.extract(
+            page_html,
+            include_comments=False,
+            include_tables=False,
+            favor_precision=True,
+        )
+        text = _clean_body_text(text)
+        if len(text) >= 120:
+            return text
+    except Exception:
+        pass
+    soup = BeautifulSoup(page_html, "html.parser")
+    article = soup.find("article") or soup.body
+    if not article:
+        return ""
+    title_key = normalize_title(title)
+    chunks = []
+    for element in article.find_all(["p", "div"]):
+        if element.find(["p", "div"]):
+            continue
+        text = " ".join(element.get_text(" ", strip=True).split())
+        if len(text) < 60 or len(text) > 1200:
+            continue
+        if normalize_title(text) == title_key or is_noise_summary_line(text):
+            continue
+        chunks.append(text)
+        if sum(len(c) for c in chunks) >= TRAFILATURA_CHARS_PER_ARTICLE:
+            break
+    return _clean_body_text(" ".join(chunks))
+
+
+def fetch_archive_body(url, title=""):
+    snapshot = lookup_archive_snapshot(url)
+    if not snapshot:
+        return ""
+    response = http_get(snapshot, timeout=35)
+    if response.status_code != 200 or "Are you a robot" in response.text[:500]:
+        return ""
+    return body_from_archive_html(response.text, title=title)
+
+
+def fetch_reader_body(url, title=""):
+    """Use r.jina.ai markdown and keep several paragraphs, not just one standfirst."""
+    response = http_get(f"https://r.jina.ai/{url}", timeout=45)
+    if response.status_code != 200:
+        return ""
+    title_key = normalize_title(title)
+    chunks = []
+    started = False
+    for line in response.text.splitlines():
+        line = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
+        line = line.replace("**", "").strip()
+        if not line:
+            continue
+        if "Takeaways" in line or line.startswith("Title:") or line.startswith("URL Source:"):
+            started = True
+            continue
+        if line.startswith("Markdown Content:"):
+            started = True
+            continue
+        if not started:
+            # Some reader responses omit the header block.
+            if len(line) >= 80:
+                started = True
+            else:
+                continue
+        if len(line) < 60:
+            continue
+        if normalize_title(line) == title_key or is_noise_summary_line(line):
+            continue
+        chunks.append(line)
+        if sum(len(c) for c in chunks) >= TRAFILATURA_CHARS_PER_ARTICLE:
+            break
+    return _clean_body_text(" ".join(chunks))
 
 
 def fill_bloomberg_summary(url, title, summary, budget):
@@ -1497,52 +1590,116 @@ def extract_article_body(url):
             include_tables=False,
             favor_precision=True,
         )
-        return re.sub(r"\s+", " ", (text or "")).strip()
+        return _clean_body_text(text)
     except Exception:
         return ""
 
 
 def enrich_articles_with_bodies(articles):
-    """Attach short Trafilatura excerpts to top articles under a total char budget."""
+    """Attach article excerpts under a char budget; Bloomberg uses archive/reader fallbacks."""
     if TRAFILATURA_MAX_ARTICLES <= 0 or TRAFILATURA_CHARS_PER_ARTICLE <= 0:
         return articles
 
-    cached_bodies = _load_json(BODIES_CACHE_PATH, {}) if RESUME else {}
-    targets = articles[: max(1, LLM_BRIEFING_MAX_HEADLINES)][:TRAFILATURA_MAX_ARTICLES]
+    cached_bodies = {} if FORCE_BODIES else (_load_json(BODIES_CACHE_PATH, {}) if RESUME else {})
+    # Prefer Bloomberg first so archive/reader budget goes to the highest-value paywalled source.
+    ranked = sorted(
+        articles[: max(1, LLM_BRIEFING_MAX_HEADLINES)],
+        key=lambda a: (0 if a.get("source") == "Bloomberg" else 1),
+    )
+    targets = ranked[:TRAFILATURA_MAX_ARTICLES]
     pending = []
     for article in targets:
         url = (article.get("url") or "").strip()
         if not url:
             continue
-        if article.get("body"):
+        cached = (cached_bodies.get(url) or "").strip()
+        # Treat short/weak cache entries as misses so archive/reader can upgrade them.
+        if not FORCE_BODIES and len(cached) >= 200:
+            article["body"] = cached[:TRAFILATURA_CHARS_PER_ARTICLE]
             continue
-        if url in cached_bodies and cached_bodies[url]:
-            article["body"] = cached_bodies[url]
+        if article.get("body") and len(article.get("body") or "") >= 200 and not FORCE_BODIES:
             continue
         pending.append(article)
 
+    archive_tries = 0
+    reader_tries = 0
+    archive_hits = 0
+    reader_hits = 0
+    direct_hits = 0
+
     def _fetch_body(article):
+        nonlocal archive_tries, reader_tries, archive_hits, reader_hits, direct_hits
         url = article.get("url", "")
+        title = article.get("title", "")
+        source = article.get("source", "")
+        is_bloomberg = source == "Bloomberg" or "bloomberg.com" in url.lower()
+
         body = extract_article_body(url)
-        # Paywalled / bot-blocked pages often yield nothing from GitHub IPs;
-        # fall back to existing archive/reader-style summary text when present.
+        method = "direct"
+        if len(body) >= 120:
+            direct_hits += 1
+        else:
+            body = ""
+
+        if not body and is_bloomberg and archive_tries < BLOOMBERG_BODY_ARCHIVE_LIMIT:
+            archive_tries += 1
+            try:
+                body = fetch_archive_body(url, title=title)
+            except Exception as exc:
+                print(f"Archive body skipped: {exc}")
+                body = ""
+            time.sleep(0.8)
+            if len(body) >= 120:
+                archive_hits += 1
+                method = "archive"
+            else:
+                body = ""
+
+        if not body and is_bloomberg and reader_tries < BLOOMBERG_BODY_READER_LIMIT:
+            reader_tries += 1
+            try:
+                body = fetch_reader_body(url, title=title)
+            except Exception as exc:
+                print(f"Reader body skipped: {exc}")
+                body = ""
+            if len(body) >= 120:
+                reader_hits += 1
+                method = "reader"
+            else:
+                body = ""
+
         if not body:
             body = (article.get("summary") or "").strip()
+            method = "summary" if body else "none"
+
         if body:
             body = body[:TRAFILATURA_CHARS_PER_ARTICLE]
-        return url, body
+        return url, body, method
 
     if pending:
-        print(f"Trafilatura extracting bodies for {len(pending)} articles...")
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            for url, body in pool.map(_fetch_body, pending):
-                if not url:
-                    continue
-                cached_bodies[url] = body
-                for article in articles:
-                    if article.get("url") == url:
-                        article["body"] = body
-                        break
+        print(
+            f"Extracting bodies for {len(pending)} articles "
+            f"(Bloomberg archive/reader enabled)..."
+        )
+        # Keep Bloomberg archive lookups mostly serial to reduce archive.ph rate limits.
+        bloomberg_pending = [a for a in pending if a.get("source") == "Bloomberg"]
+        other_pending = [a for a in pending if a.get("source") != "Bloomberg"]
+
+        outcomes = []
+        for article in bloomberg_pending:
+            outcomes.append(_fetch_body(article))
+        if other_pending:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                outcomes.extend(pool.map(_fetch_body, other_pending))
+
+        for url, body, _method in outcomes:
+            if not url:
+                continue
+            cached_bodies[url] = body
+            for article in articles:
+                if article.get("url") == url:
+                    article["body"] = body
+                    break
 
     # Enforce total char budget across briefing candidates.
     used = 0
@@ -1563,8 +1720,9 @@ def enrich_articles_with_bodies(articles):
     _save_json(BODIES_CACHE_PATH, cached_bodies)
     body_count = sum(1 for a in articles[:LLM_BRIEFING_MAX_HEADLINES] if a.get("body"))
     print(
-        f"Trafilatura bodies ready: {body_count} articles, "
-        f"~{used} chars (cap {TRAFILATURA_TOTAL_CHARS})."
+        f"Article bodies ready: {body_count} articles, ~{used} chars "
+        f"(cap {TRAFILATURA_TOTAL_CHARS}; direct={direct_hits}, "
+        f"archive={archive_hits}, reader={reader_hits})."
     )
     return articles
 
@@ -1897,11 +2055,123 @@ def build_digest_email(articles, date_str, inline_images, briefing_text=""):
     return html_body
 
 
+def fetch_yahoo_market_snapshot():
+    """Pull a compact major-index snapshot from Yahoo's public quote/chart APIs."""
+    symbols = [
+        ("^GSPC", "S&P 500"),
+        ("^DJI", "Dow"),
+        ("^IXIC", "Nasdaq"),
+        ("^HSI", "Hang Seng"),
+        ("000001.SS", "Shanghai Comp"),
+        ("GC=F", "Gold"),
+        ("CL=F", "WTI"),
+    ]
+    parts = []
+    # Prefer chart endpoint; quote API often needs cookies from cloud IPs.
+    for symbol, label in symbols:
+        try:
+            response = http_get(
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+                f"?range=5d&interval=1d",
+                timeout=15,
+                headers={**headers, "Accept": "application/json"},
+            )
+            if response.status_code != 200:
+                continue
+            result = (((response.json() or {}).get("chart") or {}).get("result") or [None])[0]
+            if not result:
+                continue
+            meta = result.get("meta") or {}
+            price = meta.get("regularMarketPrice")
+            prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+            if price is None:
+                continue
+            if prev:
+                change_pct = ((price - prev) / prev) * 100.0
+                parts.append(f"{label} {price:.2f} ({change_pct:+.2f}%)")
+            else:
+                parts.append(f"{label} {price:.2f}")
+        except Exception:
+            continue
+    if not parts:
+        print("Yahoo market snapshot skipped: no quote rows returned.")
+    return "; ".join(parts)
+
+
+def scrape_yahoo_finance(limit=None):
+    """Yahoo Finance market news via headline RSS + optional index quote snapshot."""
+    limit = limit or SOURCE_LIMITS["Yahoo Finance"]
+    feed_url = (
+        "https://feeds.finance.yahoo.com/rss/2.0/headline"
+        "?s=%5EGSPC,%5EDJI,%5EIXIC,NVDA,AAPL,MSFT,AMZN,META,GOOGL,TSLA"
+        "&region=US&lang=en-US"
+    )
+    soup = fetch_soup(feed_url, parser="xml")
+    pending = []
+    local_seen = set()
+    for item in soup.find_all("item"):
+        title = item.title.text.strip() if item.title else ""
+        link = item.link.text.strip() if item.link else ""
+        if link:
+            link = link.split("?.tsrc=")[0].split("&")[0]
+        if not title or not link:
+            continue
+        if title in local_seen or is_duplicate_title(title):
+            continue
+        # Prefer Yahoo-hosted stories; still allow strong market wires mirrored on the feed.
+        host = urlparse(link).netloc.lower()
+        if not any(
+            h in host
+            for h in ("yahoo.com", "reuters.com", "bloomberg.com", "apnews.com", "wsj.com")
+        ):
+            # Keep a few non-Yahoo market items when the feed is thin, else skip promo blogs.
+            if "fool.com" in host or "benzinga.com" in host or "stocktwits.com" in host:
+                continue
+        local_seen.add(title)
+        summary = strip_html(item.description.text if item.description else "")
+        if is_weak_summary(summary, title):
+            summary = ""
+        pending.append(
+            {
+                "title": title,
+                "url": link,
+                "summary": summary,
+                "image_url": "",
+            }
+        )
+        if len(pending) >= limit:
+            break
+
+    count = 0
+    for article in enrich_articles_batch(pending):
+        if add_result(
+            "Yahoo Finance",
+            article["title"],
+            article["url"],
+            summary=article.get("summary", ""),
+            image_url=article.get("image_url", ""),
+        ):
+            count += 1
+        if count >= limit:
+            break
+
+    snapshot = fetch_yahoo_market_snapshot()
+    if snapshot:
+        add_result(
+            "Yahoo Finance",
+            f"Market snapshot (Yahoo quotes): {snapshot}",
+            "https://finance.yahoo.com/",
+            summary=snapshot,
+            image_url="",
+        )
+
+
 scrapers = [
     ("Bloomberg", scrape_bloomberg),
     ("Reuters", scrape_reuters),
     ("Financial Times", scrape_financial_times),
     ("CNBC", scrape_cnbc),
+    ("Yahoo Finance", scrape_yahoo_finance),
     ("WallstreetCN", scrape_wallstreetcn),
     ("HKET", scrape_hket),
     ("HKEJ", scrape_hkej),

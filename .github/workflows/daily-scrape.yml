@@ -82,8 +82,9 @@ jobs:
           LLM_REASONING_EFFORT: high
           LLM_STREAM: "1"
           RESUME: "1"
-          # Set to "1" to regenerate briefing while keeping scraped articles cache.
-          FORCE_BRIEFING: "0"
+          # One-shot regen for archive-backed Bloomberg bodies + Yahoo Finance.
+          FORCE_BRIEFING: "1"
+          FORCE_BODIES: "1"
         run: python Newsheadline.py
 
       - name: Upload CSV and run cache
