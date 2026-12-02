@@ -45,7 +45,7 @@ MAX_TOTAL = 160
 DEDUP_SIMILAR_TITLES = True
 DEDUP_THRESHOLD = 0.75
 EMAIL_SUBJECT_PREFIX = "Daily News Headlines"
-SEND_EMAIL = False
+SEND_EMAIL = True
 
 # Optional LLM briefing (OpenAI-compatible /v1/chat/completions).
 LLM_API_KEY = (

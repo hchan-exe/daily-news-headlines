@@ -81,7 +81,7 @@ jobs:
           LLM_MODEL: deepseek-v4-pro
           LLM_REASONING_EFFORT: high
           LLM_PREP_MODEL: deepseek-flash
-          LLM_PREP_EFFORT: low
+          LLM_PREP_EFFORT: medium
           LLM_STREAM: "1"
           RESUME: "1"
           FORCE_BRIEFING: "0"
