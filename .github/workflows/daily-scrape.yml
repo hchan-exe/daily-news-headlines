@@ -124,7 +124,9 @@ jobs:
           EMAIL_CC: ${{ secrets.EMAIL_CC }}
           LLM_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           LLM_BASE_URL: ${{ secrets.VECTIS_BASE_URL }}
-          LLM_MODEL: deepseek-v4-pro
+          # deepseek-v4-pro is not currently routed on this Vectis Pro group.
+          # Available IDs include gpt-6.2-sol, claude-sonnet-5-5, gemini-4-neon, etc.
+          LLM_MODEL: gpt-6.2-sol
           LLM_REASONING_EFFORT: high
         run: python Newsheadline.py
 
