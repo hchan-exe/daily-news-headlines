@@ -56,8 +56,8 @@ LLM_BASE_URL = (
 LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-v4-pro").strip()
 LLM_REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "high").strip()
 # Cap digest size so high-effort thinking is less likely to hit gateway timeouts.
-LLM_BRIEFING_MAX_HEADLINES = int(os.environ.get("LLM_BRIEFING_MAX_HEADLINES", "70"))
-LLM_BRIEFING_RETRIES = int(os.environ.get("LLM_BRIEFING_RETRIES", "2"))
+LLM_BRIEFING_MAX_HEADLINES = int(os.environ.get("LLM_BRIEFING_MAX_HEADLINES", "55"))
+LLM_BRIEFING_RETRIES = int(os.environ.get("LLM_BRIEFING_RETRIES", "1"))
 
 # Edit this prompt to change how the 24h summary & commentary is written.
 # The model only sees the scraped headline/summary/URL digest below — not full article pages.
@@ -1426,10 +1426,6 @@ def generate_market_briefing(articles, date_str):
             },
         ],
     }
-    # DeepSeek V4 thinking mode: temperature is ignored; effort is controlled here.
-    if LLM_REASONING_EFFORT:
-        payload["reasoning_effort"] = LLM_REASONING_EFFORT
-
     headers = {
         "Authorization": f"Bearer {LLM_API_KEY}",
         "Content-Type": "application/json",
@@ -1441,79 +1437,92 @@ def generate_market_briefing(articles, date_str):
     }
     endpoints = _llm_endpoint_candidates(LLM_BASE_URL)
     errors = []
+    # Prefer requested effort; fall back if Vectis/Cloudflare times out (~100s).
+    effort_// = []
+    for effort in [LLM_REASONING_EFFORT, "low", "none"]:
+        effort = (effort or "").strip()
+        if effort and effort not in effort_cascade:
+            effort_cascade.append(effort)
 
     print(
         f"LLM briefing request: model={LLM_MODEL} "
-        f"effort={LLM_REASONING_EFFORT or 'default'} "
+        f"effort_plan={'>'.join(effort_cascade) or 'default'} "
         f"host={_safe_llm_host(LLM_BASE_URL)} "
         f"headlines={len(briefing_articles)}/{len(articles)}"
     )
 
-    for endpoint in endpoints:
-        for attempt in range(1, max(1, LLM_BRIEFING_RETRIES) + 1):
-            try:
-                response = requests.post(
-                    endpoint,
-                    headers=headers,
-                    json=payload,
-                    timeout=300,
-                )
-                ctype = (response.headers.get("content-type") or "").lower()
-                body_preview = (response.text or "")[:180].replace("\n", " ")
-                if "text/html" in ctype or body_preview.lstrip().lower().startswith(
-                    ("<!doctype", "<html")
-                ):
-                    errors.append(
-                        f"{endpoint} -> {response.status_code} HTML/Cloudflare challenge "
-                        f"({body_preview[:80]})"
+    for effort in effort_cascade:
+        attempt_payload = dict(payload)
+        attempt_payload["reasoning_effort"] = effort
+        for endpoint in endpoints:
+            for attempt in range(1, max(1, LLM_BRIEFING_RETRIES) + 1):
+                try:
+                    response = requests.post(
+                        endpoint,
+                        headers=headers,
+                        json=attempt_payload,
+                        timeout=300,
                     )
-                    break
-                if response.status_code in {408, 425, 429, 500, 502, 503, 504, 524}:
-                    errors.append(
-                        f"{endpoint} attempt {attempt} -> "
-                        f"{response.status_code} {body_preview[:160]}"
+                    ctype = (response.headers.get("content-type") or "").lower()
+                    body_preview = (response.text or "")[:180].replace("\n", " ")
+                    if "text/html" in ctype or body_preview.lstrip().lower().startswith(
+                        ("<!doctype", "<html")
+                    ):
+                        errors.append(
+                            f"{endpoint} effort={effort} -> "
+                            f"{response.status_code} HTML/Cloudflare "
+                            f"({body_preview[:80]})"
+                        )
+                        break
+                    if response.status_code in {408, 425, 429, 500, 502, 503, 504, 524}:
+                        errors.append(
+                            f"{endpoint} effort={effort} attempt {attempt} -> "
+                            f"{response.status_code} {body_preview[:120]}"
+                        )
+                        if attempt < LLM_BRIEFING_RETRIES:
+                            time.sleep(2 * attempt)
+                            continue
+                        break
+                    if response.status_code >= 400:
+                        errors.append(
+                            f"{endpoint} effort={effort} -> "
+                            f"{response.status_code} {body_preview[:200]}"
+                        )
+                        break
+                    data = response.json()
+                    choice = (data.get("choices") or [{}])[0]
+                    message = choice.get("message") or {}
+                    content = (message.get("content") or "").strip()
+                    reasoning = (
+                        message.get("reasoning_content")
+                        or message.get("reasoning")
+                        or ""
                     )
-                    if attempt < LLM_BRIEFING_RETRIES:
-                        time.sleep(3 * attempt)
-                        continue
-                    break
-                if response.status_code >= 400:
-                    errors.append(
-                        f"{endpoint} -> {response.status_code} {body_preview[:200]}"
-                    )
-                    break
-                data = response.json()
-                choice = (data.get("choices") or [{}])[0]
-                message = choice.get("message") or {}
-                content = (message.get("content") or "").strip()
-                reasoning = (
-                    message.get("reasoning_content")
-                    or message.get("reasoning")
-                    or ""
-                )
-                finish = choice.get("finish_reason")
-                usage = data.get("usage") or {}
-                if content:
-                    print(
-                        f"LLM market briefing generated "
-                        f"({len(content)} chars via {LLM_MODEL}; "
-                        f"finish={finish}; "
-                        f"completion_tokens={usage.get('completion_tokens')})."
-                    )
-                else:
+                    finish = choice.get("finish_reason")
+                    usage = data.get("usage") or {}
+                    if content:
+                        print(
+                            f"LLM market briefing generated "
+                            f"({len(content)} chars via {LLM_MODEL}; "
+                            f"effort={effort}; finish={finish}; "
+                            f"completion_tokens={usage.get('completion_tokens')})."
+                        )
+                        return content
                     print(
                         "LLM market briefing returned empty content "
-                        f"(finish={finish}; reasoning_chars={len(str(reasoning))}; "
-                        f"usage={usage})."
+                        f"(effort={effort}; finish={finish}; "
+                        f"reasoning_chars={len(str(reasoning))}; usage={usage})."
                     )
-                return content
-            except Exception as exc:
-                errors.append(f"{endpoint} attempt {attempt} -> {exc}")
-                if attempt < LLM_BRIEFING_RETRIES:
-                    time.sleep(3 * attempt)
-                    continue
+                    break
+                except Exception as exc:
+                    errors.append(
+                        f"{endpoint} effort={effort} attempt {attempt} -> {exc}"
+                    )
+                    if attempt < LLM_BRIEFING_RETRIES:
+                        time.sleep(2 * attempt)
+                        continue
 
-    print("LLM market briefing skipped: " + " | ".join(errors[:3]))
+    print("LLM market briefing skipped: " + " | ".join(errors[:4]))
     return ""
 
 
