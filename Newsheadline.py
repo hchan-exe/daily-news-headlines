@@ -1522,10 +1522,15 @@ def enrich_articles_with_bodies(articles):
         pending.append(article)
 
     def _fetch_body(article):
-        body = extract_article_body(article.get("url", ""))
+        url = article.get("url", "")
+        body = extract_article_body(url)
+        # Paywalled / bot-blocked pages often yield nothing from GitHub IPs;
+        # fall back to existing archive/reader-style summary text when present.
+        if not body:
+            body = (article.get("summary") or "").strip()
         if body:
             body = body[:TRAFILATURA_CHARS_PER_ARTICLE]
-        return article.get("url", ""), body
+        return url, body
 
     if pending:
         print(f"Trafilatura extracting bodies for {len(pending)} articles...")
@@ -1656,7 +1661,7 @@ def generate_market_briefing(articles, date_str):
     payload = {
         "model": LLM_MODEL,
         # High-effort thinking can burn thousands of tokens before the final answer.
-        "max_tokens": 4096,
+        "max_tokens": 16384,
         "stream": bool(LLM_STREAM),
         "messages": [
             {
