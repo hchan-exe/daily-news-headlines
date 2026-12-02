@@ -63,7 +63,7 @@ LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-v4-pro").strip()
 LLM_REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "high").strip()
 # Stage 1 prep model: clusters/extracts all 100+ articles into a compact fact sheet.
 LLM_PREP_MODEL = os.environ.get("LLM_PREP_MODEL", "deepseek-flash").strip()
-LLM_PREP_EFFORT = os.environ.get("LLM_PREP_EFFORT", "high").strip()
+LLM_PREP_EFFORT = os.environ.get("LLM_PREP_EFFORT", "low").strip()
 # Cap digest size; keep streaming enabled for high-effort / reasoning models.
 LLM_BRIEFING_MAX_HEADLINES = int(os.environ.get("LLM_BRIEFING_MAX_HEADLINES", "120"))
 LLM_BRIEFING_RETRIES = int(os.environ.get("LLM_BRIEFING_RETRIES", "1"))
