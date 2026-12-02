@@ -125,7 +125,8 @@ jobs:
           LLM_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           LLM_BASE_URL: ${{ secrets.VECTIS_BASE_URL }}
           LLM_MODEL: deepseek-v4-pro
-          LLM_REASONING_EFFORT: high
+          # high often hits Vectis Cloudflare 524 (~100s). Use low while iterating on prompts.
+          LLM_REASONING_EFFORT: low
         run: python Newsheadline.py
 
       - name: Upload CSV artifact

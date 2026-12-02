@@ -1438,20 +1438,20 @@ def generate_market_briefing(articles, date_str):
     endpoints = _llm_endpoint_candidates(LLM_BASE_URL)
     errors = []
     # Prefer requested effort; fall back if Vectis/Cloudflare times out (~100s).
-    effort_// = []
+    effort_plan = []
     for effort in [LLM_REASONING_EFFORT, "low", "none"]:
         effort = (effort or "").strip()
-        if effort and effort not in effort_cascade:
-            effort_cascade.append(effort)
+        if effort and effort not in effort_plan:
+            effort_plan.append(effort)
 
     print(
         f"LLM briefing request: model={LLM_MODEL} "
-        f"effort_plan={'>'.join(effort_cascade) or 'default'} "
+        f"effort_plan={'>'.join(effort_plan) or 'default'} "
         f"host={_safe_llm_host(LLM_BASE_URL)} "
         f"headlines={len(briefing_articles)}/{len(articles)}"
     )
 
-    for effort in effort_cascade:
+    for effort in effort_plan:
         attempt_payload = dict(payload)
         attempt_payload["reasoning_effort"] = effort
         for endpoint in endpoints:
