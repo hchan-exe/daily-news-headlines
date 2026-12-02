@@ -6,8 +6,14 @@ import os
 import re
 import smtplib
 import ssl
+import sys
 import threading
 import time
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
@@ -55,35 +61,50 @@ LLM_BASE_URL = (
 ).strip().rstrip("/")
 LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-v4-pro").strip()
 LLM_REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "high").strip()
+# Stage 1 prep model: clusters/extracts all 100+ articles into a compact fact sheet.
+LLM_PREP_MODEL = os.environ.get("LLM_PREP_MODEL", "deepseek-flash").strip()
+LLM_PREP_EFFORT = os.environ.get("LLM_PREP_EFFORT", "high").strip()
 # Cap digest size; keep streaming enabled for high-effort / reasoning models.
-LLM_BRIEFING_MAX_HEADLINES = int(os.environ.get("LLM_BRIEFING_MAX_HEADLINES", "70"))
+LLM_BRIEFING_MAX_HEADLINES = int(os.environ.get("LLM_BRIEFING_MAX_HEADLINES", "120"))
 LLM_BRIEFING_RETRIES = int(os.environ.get("LLM_BRIEFING_RETRIES", "1"))
 LLM_STREAM = os.environ.get("LLM_STREAM", "1").strip().lower() not in {"0", "false", "no"}
-# Trafilatura body excerpts for grounding (char budgets keep token cost bounded).
-TRAFILATURA_MAX_ARTICLES = int(os.environ.get("TRAFILATURA_MAX_ARTICLES", "28"))
-TRAFILATURA_CHARS_PER_ARTICLE = int(os.environ.get("TRAFILATURA_CHARS_PER_ARTICLE", "900"))
-TRAFILATURA_TOTAL_CHARS = int(os.environ.get("TRAFILATURA_TOTAL_CHARS", "16000"))
+# Trafilatura body excerpts for grounding (1 representative per cluster keeps cost bounded).
+TRAFILATURA_MAX_ARTICLES = int(os.environ.get("TRAFILATURA_MAX_ARTICLES", "36"))
+TRAFILATURA_CHARS_PER_ARTICLE = int(os.environ.get("TRAFILATURA_CHARS_PER_ARTICLE", "850"))
+TRAFILATURA_TOTAL_CHARS = int(os.environ.get("TRAFILATURA_TOTAL_CHARS", "20000"))
 # Keep Chinese/HK sources in the LLM digest even when Bloomberg dominates the scrape list.
 BRIEFING_SOURCE_QUOTAS = {
-    "Bloomberg": 18,
-    "Reuters": 12,
-    "Yahoo Finance": 8,
-    "Financial Times": 4,
-    "CNBC": 4,
-    "Seeking Alpha": 3,
-    "華爾街見聞": 8,
-    "香港經濟日報": 6,
-    "信報財經": 6,
+    "Bloomberg": 35,
+    "Reuters": 25,
+    "Yahoo Finance": 12,
+    "Financial Times": 8,
+    "CNBC": 8,
+    "Seeking Alpha": 6,
+    "華爾街見聞": 10,
+    "香港經濟日報": 8,
+    "信報財經": 8,
 }
 CHINESE_SOURCES = {"華爾街見聞", "香港經濟日報", "信報財經"}
+SOURCE_AUTHORITY = {
+    "Bloomberg": 10,
+    "Reuters": 9,
+    "Financial Times": 8,
+    "Yahoo Finance": 7,
+    "華爾街見聞": 7,
+    "香港經濟日報": 6,
+    "信報財經": 6,
+    "CNBC": 6,
+    "Seeking Alpha": 5,
+}
 # Prefer archive.ph / r.jina.ai for paywalled Bloomberg bodies when direct fetch fails.
 BLOOMBERG_BODY_ARCHIVE_LIMIT = int(os.environ.get("BLOOMBERG_BODY_ARCHIVE_LIMIT", "12"))
-BLOOMBERG_BODY_READER_LIMIT = int(os.environ.get("BLOOMBERG_BODY_READER_LIMIT", "12"))
+BLOOMBERG_BODY_READER_LIMIT = int(os.environ.get("BLOOMBERG_BODY_READER_LIMIT", "14"))
 # Resume same-day scrape/briefing from .run_cache/ instead of starting over.
 RESUME = os.environ.get("RESUME", "1").strip().lower() not in {"0", "false", "no"}
 FORCE_RESCRAPE = os.environ.get("FORCE_RESCRAPE", "").strip().lower() in {"1", "true", "yes"}
 FORCE_BRIEFING = os.environ.get("FORCE_BRIEFING", "").strip().lower() in {"1", "true", "yes"}
 FORCE_BODIES = os.environ.get("FORCE_BODIES", "").strip().lower() in {"1", "true", "yes"}
+FORCE_PREP = os.environ.get("FORCE_PREP", "").strip().lower() in {"1", "true", "yes"}
 
 # Edit this prompt to change how the 24h summary & commentary is written.
 # Prefer Trafilatura body excerpts when present; otherwise RSS/meta summaries + headlines.
@@ -112,7 +133,7 @@ CONTENT RULES:
 OUTPUT FORMAT (use bullet points throughout; bold the first sentence of every bullet):
 
 Market Overview:
-- **Opening summary of 24h market tone and equity moves.** Quote exact 1D / MTD / YTD figures from the MARKET PERFORMANCE table where relevant.
+- **Opening summary of 24h market tone and equity moves.** Quote exact 1D / MTD / YTD figures from the MARKET PERFORMANCE table where relevant. Treasury yields present in bps move instead of percentage move..
 - **Rates, FX, commodities, and VIX snapshot.** Add brief cross-asset context from the past 24 hours.
 - (Up to 3 concise bullets.)
 
@@ -271,6 +292,8 @@ headers = {
 }
 results = []
 seen_titles = []
+_seen_title_keys = set()
+_RESULTS_LOCK = threading.Lock()
 filePath = os.path.dirname(os.path.abspath(__file__))
 _LOCAL_IMAGE_CACHE = {}
 _THREAD_LOCAL = threading.local()
@@ -279,6 +302,7 @@ CACHE_DIR = os.path.join(filePath, ".run_cache", _CACHE_DAY)
 ARTICLES_CACHE_PATH = os.path.join(CACHE_DIR, "articles.json")
 SOURCES_DONE_PATH = os.path.join(CACHE_DIR, "sources_done.json")
 BODIES_CACHE_PATH = os.path.join(CACHE_DIR, "bodies.json")
+PREP_CACHE_PATH = os.path.join(CACHE_DIR, "prep_notes.txt")
 BRIEFING_CACHE_PATH = os.path.join(CACHE_DIR, "briefing.txt")
 
 
@@ -306,24 +330,28 @@ def _save_json(path, payload):
 
 def restore_results_from_articles(articles_list):
     """Rebuild global results/seen_titles from a cached article list."""
-    global results, seen_titles
-    results = []
-    seen_titles = []
-    for article in articles_list or []:
-        title = (article.get("title") or "").strip()
-        if not title:
-            continue
-        results.append(
-            {
-                "source": article.get("source", ""),
-                "title": title,
-                "url": article.get("url", ""),
-                "summary": article.get("summary", ""),
-                "image_url": article.get("image_url", ""),
-                "body": article.get("body", ""),
-            }
-        )
-        seen_titles.append(normalize_title(title))
+    global results, seen_titles, _seen_title_keys
+    with _RESULTS_LOCK:
+        results = []
+        seen_titles = []
+        _seen_title_keys = set()
+        for article in articles_list or []:
+            title = (article.get("title") or "").strip()
+            if not title:
+                continue
+            key = normalize_title(title)
+            results.append(
+                {
+                    "source": article.get("source", ""),
+                    "title": title,
+                    "url": article.get("url", ""),
+                    "summary": article.get("summary", ""),
+                    "image_url": article.get("image_url", ""),
+                    "body": article.get("body", ""),
+                }
+            )
+            seen_titles.append(title)
+            _seen_title_keys.add(key)
 
 
 def get_http_session():
@@ -485,9 +513,11 @@ def normalize_title(title):
 
 
 def is_duplicate_title(title):
-    if not DEDUP_SIMILAR_TITLES:
-        return normalize_title(title) in {normalize_title(t) for t in seen_titles}
     normalized = normalize_title(title)
+    if normalized in _seen_title_keys:
+        return True
+    if not DEDUP_SIMILAR_TITLES:
+        return False
     for seen in seen_titles:
         if SequenceMatcher(None, normalized, normalize_title(seen)).ratio() >= DEDUP_THRESHOLD:
             return True
@@ -501,19 +531,21 @@ def add_result(source, title, url, summary="", image_url=""):
     image_url = image_url.strip()
     if not title or not url:
         return False
-    if is_duplicate_title(title):
-        return False
-    seen_titles.append(title)
-    results.append(
-        {
-            "source": source,
-            "title": title,
-            "url": url,
-            "summary": summary,
-            "image_url": image_url or DEFAULT_IMAGES.get(source, ""),
-        }
-    )
-    return True
+    with _RESULTS_LOCK:
+        if is_duplicate_title(title):
+            return False
+        seen_titles.append(title)
+        _seen_title_keys.add(normalize_title(title))
+        results.append(
+            {
+                "source": source,
+                "title": title,
+                "url": url,
+                "summary": summary,
+                "image_url": image_url or DEFAULT_IMAGES.get(source, ""),
+            }
+        )
+        return True
 
 
 def fetch_soup(url, parser="html.parser"):
@@ -1608,12 +1640,132 @@ def extract_article_body(url):
         return ""
 
 
+_CLUSTER_STOPWORDS = {
+    "the", "a", "an", "and", "or", "for", "of", "to", "in", "on", "at", "by",
+    "with", "from", "as", "is", "are", "was", "were", "be", "been", "being",
+    "after", "over", "into", "amid", "says", "say", "said", "will", "new",
+    "may", "could", "would", "that", "this", "its", "their", "his", "her",
+    "us", "u.s", "uk", "eu", "china", "asia", "global", "market", "markets",
+    "stocks", "stock", "shares", "news", "report", "reports", "update",
+}
+
+
+def _canonical_article_url(url):
+    parsed = urlparse((url or "").strip())
+    if not parsed.netloc:
+        return ""
+    return f"{parsed.netloc.lower()}{parsed.path.rstrip('/').lower()}"
+
+
+def _cluster_features(article):
+    title = (article.get("title") or "").strip()
+    summary = (article.get("summary") or "").strip()[:160]
+    raw = f"{title} {summary}"
+    tokens = [
+        t for t in re.findall(r"[a-z0-9]{2,}|[\u4e00-\u9fff]{2,}", raw.lower())
+        if t not in _CLUSTER_STOPWORDS
+    ]
+    unigrams = set(tokens)
+    bigrams = {f"{tokens[i]}_{tokens[i+1]}" for i in range(len(tokens) - 1)}
+    # Proper nouns / tickers / numbers carry high cross-outlet clustering signal.
+    entities = {
+        e.lower()
+        for e in re.findall(r"\b[A-Z][A-Za-z0-9\.-]{2,}\b|\b\d+(?:[\.,]\d+)?\b", title)
+        if e.lower() not in _CLUSTER_STOPWORDS
+    }
+    return {
+        "canon_url": _canonical_article_url(article.get("url", "")),
+        "tokens": unigrams | bigrams,
+        "entities": entities,
+    }
+
+
+def cluster_articles(articles):
+    """
+    Courier / Techmeme-style story clustering via Union-Find:
+    1) Canonical URL match
+    2) Normalized word+bigram Jaccard >= 0.34
+    3) Shared rare entity/number >= 2 with Jaccard >= 0.16
+    Returns clusters ordered by multi-source validation + source authority.
+    """
+    n = len(articles)
+    if n == 0:
+        return []
+    feats = [_cluster_features(a) for a in articles]
+    parent = list(range(n))
+
+    def _find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a, b):
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    url_owner = {}
+    for idx, feat in enumerate(feats):
+        cu = feat["canon_url"]
+        if cu:
+            if cu in url_owner:
+                _union(url_owner[cu], idx)
+            else:
+                url_owner[cu] = idx
+
+    for i in range(n):
+        ti = feats[i]["tokens"]
+        ei = feats[i]["entities"]
+        if not ti:
+            continue
+        for j in range(i + 1, n):
+            tj = feats[j]["tokens"]
+            if not tj:
+                continue
+            inter = len(ti & tj)
+            if inter == 0:
+                continue
+            union_sz = len(ti | tj)
+            jacc = inter / union_sz if union_sz else 0.0
+            if jacc >= 0.34:
+                _union(i, j)
+                continue
+            if jacc >= 0.16 and len(ei & feats[j]["entities"]) >= 2:
+                _union(i, j)
+
+    groups = {}
+    for idx in range(n):
+        groups.setdefault(_find(idx), []).append(articles[idx])
+
+    def _article_rank(a):
+        return (
+            1 if (a.get("body") or "").strip() else 0,
+            1 if (a.get("summary") or "").strip() else 0,
+            SOURCE_AUTHORITY.get(a.get("source", ""), 3),
+        )
+
+    clusters = []
+    for members in groups.values():
+        ordered = sorted(members, key=_article_rank, reverse=True)
+        unique_sources = len({m.get("source", "") for m in ordered if m.get("source")})
+        top_auth = max(SOURCE_AUTHORITY.get(m.get("source", ""), 3) for m in ordered)
+        clusters.append(
+            {
+                "members": ordered,
+                "size": len(ordered),
+                "unique_sources": unique_sources,
+                "score": unique_sources * 10 + len(ordered) * 2 + top_auth,
+            }
+        )
+
+    clusters.sort(key=lambda c: (-c["score"], -c["size"]))
+    return clusters
+
+
 def select_briefing_articles(articles):
     """
-    Build a source-balanced digest list.
-
-    Without quotas, Bloomberg/Reuters fill the first N slots and Chinese/HK
-    outlets never reach the LLM even though they were scraped successfully.
+    Build a source-balanced digest list across all scraped outlets.
     """
     max_n = max(1, LLM_BRIEFING_MAX_HEADLINES)
     selected = []
@@ -1622,7 +1774,6 @@ def select_briefing_articles(articles):
     for article in articles:
         by_source.setdefault(article.get("source", ""), []).append(article)
 
-    # First pass: honour per-source quotas (Chinese/HK included by design).
     for source, quota in BRIEFING_SOURCE_QUOTAS.items():
         for article in by_source.get(source, [])[:quota]:
             key = (article.get("source", ""), article.get("url", ""), article.get("title", ""))
@@ -1631,17 +1782,19 @@ def select_briefing_articles(articles):
             selected.append(article)
             selected_ids.add(key)
             if len(selected) >= max_n:
-                return selected
-
-    # Second pass: fill remaining slots from leftover articles in scrape order.
-    for article in articles:
-        key = (article.get("source", ""), article.get("url", ""), article.get("title", ""))
-        if key in selected_ids:
-            continue
-        selected.append(article)
-        selected_ids.add(key)
+                break
         if len(selected) >= max_n:
             break
+
+    if len(selected) < max_n:
+        for article in articles:
+            key = (article.get("source", ""), article.get("url", ""), article.get("title", ""))
+            if key in selected_ids:
+                continue
+            selected.append(article)
+            selected_ids.add(key)
+            if len(selected) >= max_n:
+                break
 
     source_counts = {}
     for article in selected:
@@ -1655,7 +1808,7 @@ def select_briefing_articles(articles):
 
 
 def build_market_performance_table():
-    """Free Yahoo/yfinance 1D, MTD, YTD performance for major assets."""
+    """Free Yahoo/yfinance 1D, MTD, YTD performance for major assets (parallel)."""
     tickers = [
         ("^GSPC", "S&P 500"),
         ("^DJI", "Dow Jones"),
@@ -1678,23 +1831,18 @@ def build_market_performance_table():
         print("yfinance not installed; MARKET PERFORMANCE table skipped.")
         return ""
 
-    lines = [
-        "MARKET PERFORMANCE (Yahoo Finance / yfinance; % change):",
-        "Asset | Last | 1D | MTD | YTD",
-    ]
-    ok = 0
-    for symbol, label in tickers:
+    def _fetch_one(pair):
+        symbol, label = pair
         try:
             hist = yf.Ticker(symbol).history(period="1y", auto_adjust=True)
             if hist is None or hist.empty or "Close" not in hist:
-                continue
+                return None
             close = hist["Close"].dropna()
             if len(close) < 2:
-                continue
+                return None
             last = float(close.iloc[-1])
             prev = float(close.iloc[-2])
             d1 = ((last / prev) - 1.0) * 100.0 if prev else None
-
             last_ts = close.index[-1]
             month_mask = (close.index.year == last_ts.year) & (
                 close.index.month == last_ts.month
@@ -1702,56 +1850,60 @@ def build_market_performance_table():
             month_start = close.loc[month_mask].iloc[0] if month_mask.any() else None
             year_mask = close.index.year == last_ts.year
             year_start = close.loc[year_mask].iloc[0] if year_mask.any() else None
-            mtd = (
-                ((last / float(month_start)) - 1.0) * 100.0
-                if month_start
-                else None
-            )
-            ytd = (
-                ((last / float(year_start)) - 1.0) * 100.0
-                if year_start
-                else None
-            )
+            mtd = ((last / float(month_start)) - 1.0) * 100.0 if month_start else None
+            ytd = ((last / float(year_start)) - 1.0) * 100.0 if year_start else None
 
             def _fmt(val):
                 return f"{val:+.2f}%" if val is not None else "n/a"
 
-            # Yields: show level and bp-ish daily move context via % still OK for briefing.
-            if symbol == "^TNX":
-                lines.append(
-                    f"{label} | {last:.2f}% | {_fmt(d1)} | {_fmt(mtd)} | {_fmt(ytd)}"
-                )
-            else:
-                lines.append(
-                    f"{label} | {last:.2f} | {_fmt(d1)} | {_fmt(mtd)} | {_fmt(ytd)}"
-                )
-            ok += 1
-        except Exception as exc:
-            print(f"Performance skip {symbol}: {exc}")
-            continue
+            suffix = "%" if symbol == "^TNX" else ""
+            return f"{label} | {last:.2f}{suffix} | {_fmt(d1)} | {_fmt(mtd)} | {_fmt(ytd)}"
+        except Exception:
+            return None
 
-    if ok == 0:
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        rows = [row for row in pool.map(_fetch_one, tickers) if row]
+
+    if not rows:
         print("MARKET PERFORMANCE table empty.")
         return ""
-    print(f"MARKET PERFORMANCE table ready ({ok} assets).")
-    return "\n".join(lines)
+    print(f"MARKET PERFORMANCE table ready ({len(rows)} assets).")
+    return "\n".join(
+        [
+            "MARKET PERFORMANCE (Yahoo Finance / yfinance; % change):",
+            "Asset | Last | 1D | MTD | YTD",
+            *rows,
+        ]
+    )
 
 
 def enrich_articles_with_bodies(articles):
-    """Attach article excerpts under a char budget; Bloomberg uses archive/reader fallbacks."""
+    """Attach article excerpts to cluster centroids under a char budget."""
     if TRAFILATURA_MAX_ARTICLES <= 0 or TRAFILATURA_CHARS_PER_ARTICLE <= 0:
         return articles
 
     cached_bodies = {} if FORCE_BODIES else (_load_json(BODIES_CACHE_PATH, {}) if RESUME else {})
-    # Prefer Chinese/HK (usually openly readable) then Bloomberg for archive/reader spend.
-    ranked = sorted(
-        select_briefing_articles(articles),
-        key=lambda a: (
-            0 if a.get("source") in CHINESE_SOURCES else 1,
-            0 if a.get("source") == "Bloomberg" else 1,
-        ),
+    balanced = select_briefing_articles(articles)
+    clusters = cluster_articles(balanced)
+    # Pick 1 best representative per cluster (preferring Chinese/HK & Bloomberg) so we
+    # never burn reader/archive budget on 5 copies of the same story.
+    centroids = []
+    for cluster in clusters:
+        members = cluster["members"]
+        best = sorted(
+            members,
+            key=lambda a: (
+                0 if a.get("source") in CHINESE_SOURCES else 1,
+                0 if a.get("source") == "Bloomberg" else 1,
+                -SOURCE_AUTHORITY.get(a.get("source", ""), 3),
+            ),
+        )[0]
+        centroids.append(best)
+
+    print(
+        f"Story clustering: {len(balanced)} digest articles -> {len(clusters)} unique clusters."
     )
-    targets = ranked[:TRAFILATURA_MAX_ARTICLES]
+    targets = centroids[:TRAFILATURA_MAX_ARTICLES]
     pending = []
     for article in targets:
         url = (article.get("url") or "").strip()
@@ -1931,71 +2083,32 @@ def _parse_nonstream_chat(response):
 
 
 def build_briefing_digest(articles):
+    """Format clustered stories so Stage 1 sees all 100+ sources grouped by topic."""
     briefing_articles = select_briefing_articles(articles)
+    clusters = cluster_articles(briefing_articles)
     digest_lines = []
-    for idx, article in enumerate(briefing_articles, 1):
-        source = article.get("source", "")
-        lang_note = ""
-        if source in CHINESE_SOURCES:
-            lang_note = " [Chinese/HK source — translate facts into English in the briefing]"
-        parts = [
-            f"{idx}. [{source}]{lang_note} {article.get('title', '')}"
-        ]
-        summary = (article.get("summary") or "").strip()
-        if summary:
-            parts.append(f"Summary: {summary[:320]}")
-        body = (article.get("body") or "").strip()
-        if body:
-            parts.append(f"Body: {body}")
-        url = (article.get("url") or "").strip()
-        if url:
-            parts.append(f"URL: {url}")
-        digest_lines.append("\n".join(parts))
-    return briefing_articles, digest_lines
+    for c_idx, cluster in enumerate(clusters, 1):
+        members = cluster["members"]
+        outlets = ", ".join(dict.fromkeys(m.get("source", "") for m in members if m.get("source")))
+        header = f"[Cluster {c_idx} | {cluster['size']} items | {outlets}]"
+        item_blocks = [header]
+        for m in members:
+            source = m.get("source", "")
+            lang = " [ZH/HK]" if source in CHINESE_SOURCES else ""
+            lines = [f"- [{source}]{lang} {m.get('title', '')}"]
+            summary = (m.get("summary") or "").strip()
+            if summary:
+                lines.append(f"  Summary: {summary[:280]}")
+            body = (m.get("body") or "").strip()
+            if body:
+                lines.append(f"  Body: {body}")
+            item_blocks.append("\n".join(lines))
+        digest_lines.append("\n".join(item_blocks))
+    return briefing_articles, clusters, digest_lines
 
 
-def generate_market_briefing(articles, date_str):
-    """Call an OpenAI-compatible LLM to synthesize a 24h global market commentary."""
-    if not LLM_API_KEY:
-        return ""
-
-    if RESUME and not FORCE_BRIEFING and os.path.isfile(BRIEFING_CACHE_PATH):
-        with open(BRIEFING_CACHE_PATH, "r", encoding="utf-8") as handle:
-            cached = handle.read().strip()
-        if cached:
-            print(f"Resuming cached briefing ({len(cached)} chars).")
-            return cached
-
-    performance_block = build_market_performance_table()
-    articles = enrich_articles_with_bodies(articles)
-    briefing_articles, digest_lines = build_briefing_digest(articles)
-    prompt = BRIEFING_USER_INSTRUCTIONS.format(date_str=date_str)
-    user_content = prompt + "\n\n"
-    if performance_block:
-        user_content += performance_block + "\n\n"
-    user_content += (
-        "SOURCE DIGEST (only allowed source material; "
-        "prefer Body over Summary over headline; "
-        "translate Chinese/HK source facts into English):\n\n"
-        + "\n\n".join(digest_lines)
-    )
-
-    payload = {
-        "model": LLM_MODEL,
-        # High-effort thinking can burn thousands of tokens before the final answer.
-        "max_tokens": 16384,
-        "stream": bool(LLM_STREAM),
-        "messages": [
-            {
-                "role": "system",
-                "content": BRIEFING_SYSTEM_PROMPT,
-            },
-            {
-                "role": "user",
-                "content": user_content,
-            },
-        ],
-    }
+def _call_llm_chat(model, effort_plan, messages, max_tokens=16384, label="LLM"):
+    """Reusable streaming/non-streaming OpenAI-compatible chat helper."""
     headers = {
         "Authorization": f"Bearer {LLM_API_KEY}",
         "Content-Type": "application/json",
@@ -2007,32 +2120,35 @@ def generate_market_briefing(articles, date_str):
     }
     endpoints = _llm_endpoint_candidates(LLM_BASE_URL)
     errors = []
-    # Prefer requested effort; fall back if the gateway still struggles.
-    effort_plan = []
-    for effort in [LLM_REASONING_EFFORT, "low", "none"]:
+    efforts = []
+    for effort in effort_plan:
         effort = (effort or "").strip()
-        if effort and effort not in effort_plan:
-            effort_plan.append(effort)
+        if effort and effort not in efforts:
+            efforts.append(effort)
+    if not efforts:
+        efforts = [""]
 
     print(
-        f"LLM briefing request: model={LLM_MODEL} "
-        f"stream={LLM_STREAM} "
-        f"effort_plan={'>'.join(effort_plan) or 'default'} "
-        f"host={_safe_llm_host(LLM_BASE_URL)} "
-        f"headlines={len(briefing_articles)}/{len(articles)}"
+        f"{label} request: model={model} stream={LLM_STREAM} "
+        f"effort_plan={'>'.join(efforts) or 'default'} host={_safe_llm_host(LLM_BASE_URL)}"
     )
 
-    for effort in effort_plan:
-        attempt_payload = dict(payload)
-        attempt_payload["reasoning_effort"] = effort
+    for effort in efforts:
+        payload = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "stream": bool(LLM_STREAM),
+            "messages": messages,
+        }
+        if effort:
+            payload["reasoning_effort"] = effort
         for endpoint in endpoints:
             for attempt in range(1, max(1, LLM_BRIEFING_RETRIES) + 1):
                 try:
-                    # Streaming keeps Cloudflare's idle timer alive while the model thinks.
                     with requests.post(
                         endpoint,
                         headers=headers,
-                        json=attempt_payload,
+                        json=payload,
                         stream=bool(LLM_STREAM),
                         timeout=(30, 600),
                     ) as response:
@@ -2063,7 +2179,6 @@ def generate_market_briefing(articles, date_str):
                                 response
                             )
                         else:
-                            # Gateway ignored stream or returned a normal JSON body.
                             response.encoding = "utf-8"
                             content, reasoning, finish, usage = _parse_nonstream_chat(
                                 response
@@ -2071,17 +2186,14 @@ def generate_market_briefing(articles, date_str):
 
                     if content:
                         print(
-                            f"LLM market briefing generated "
-                            f"({len(content)} chars via {LLM_MODEL}; "
-                            f"effort={effort}; finish={finish}; "
+                            f"{label} generated ({len(content)} chars via {model}; "
+                            f"effort={effort or 'default'}; finish={finish}; "
+                            f"prompt_tokens={usage.get('prompt_tokens')}; "
                             f"completion_tokens={usage.get('completion_tokens')})."
                         )
-                        _ensure_cache_dir()
-                        with open(BRIEFING_CACHE_PATH, "w", encoding="utf-8") as handle:
-                            handle.write(content)
                         return content
                     print(
-                        "LLM market briefing returned empty content "
+                        f"{label} returned empty content "
                         f"(effort={effort}; finish={finish}; "
                         f"reasoning_chars={len(str(reasoning))}; usage={usage})."
                     )
@@ -2094,8 +2206,122 @@ def generate_market_briefing(articles, date_str):
                         time.sleep(2 * attempt)
                         continue
 
-    print("LLM market briefing skipped: " + " | ".join(errors[:4]))
+    print(f"{label} skipped: " + " | ".join(errors[:4]))
     return ""
+
+
+PREP_SYSTEM_PROMPT = (
+    "You are a financial news research assistant. Read the pre-clustered news digest "
+    "across English and Chinese/HK outlets. Merge any remaining cross-language duplicates "
+    "and extract a compact, strictly factual, source-grounded fact sheet in English. "
+    "Do not invent facts or include source names/URLs."
+)
+
+PREP_USER_PROMPT = """\
+Digest all clusters below into a compact English Fact Sheet for a senior market strategist.
+
+RULES:
+- Merge cross-language duplicates (e.g. English + Chinese coverage of the same event).
+- Keep exact numbers, dates, percentages, company/person names, and observed market reactions.
+- Translate Chinese/HK ([ZH/HK]) stories accurately into English.
+- Drop trivial, stale, or lifestyle items.
+- Do NOT include outlet names, URLs, or article numbers.
+
+OUTPUT FORMAT (grouped concisely by bucket, plain text bullets):
+US:
+- [High/Med] Fact + key numbers + [Bullish/Bearish/Mixed]
+Asia:
+- [High/Med] Fact + key numbers + [Bullish/Bearish/Mixed]
+EU:
+- [High/Med] Fact + key numbers + [Bullish/Bearish/Mixed]
+Others:
+- [High/Med] Fact + key numbers + [Bullish/Bearish/Mixed]
+Geopolitics:
+- [High/Med] Fact + key numbers + [Bullish/Bearish/Mixed]
+Industry:
+- [High/Med] Deals / AI / tech / corporate moves + key numbers + [Bullish/Bearish/Mixed]
+"""
+
+
+def generate_market_briefing(articles, date_str):
+    """Two-stage LLM pipeline: deepseek-flash prep -> deepseek-v4-pro synthesis."""
+    if not LLM_API_KEY:
+        return ""
+
+    if RESUME and not FORCE_BRIEFING and os.path.isfile(BRIEFING_CACHE_PATH):
+        with open(BRIEFING_CACHE_PATH, "r", encoding="utf-8") as handle:
+            cached = handle.read().strip()
+        if cached:
+            print(f"Resuming cached briefing ({len(cached)} chars).")
+            return cached
+
+    performance_block = build_market_performance_table()
+    articles = enrich_articles_with_bodies(articles)
+    briefing_articles, clusters, digest_lines = build_briefing_digest(articles)
+
+    # Stage 1: deepseek-flash (high reasoning) digests all 100+ clustered articles.
+    prep_notes = ""
+    if LLM_PREP_MODEL:
+        if RESUME and not FORCE_PREP and not FORCE_BRIEFING and os.path.isfile(PREP_CACHE_PATH):
+            with open(PREP_CACHE_PATH, "r", encoding="utf-8") as handle:
+                prep_notes = handle.read().strip()
+            if prep_notes:
+                print(f"Resumed cached Stage-1 prep ({len(prep_notes)} chars).")
+        if not prep_notes:
+            prep_messages = [
+                {"role": "system", "content": PREP_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        PREP_USER_PROMPT
+                        + f"\nCLUSTERED DIGEST ({len(briefing_articles)} articles in {len(clusters)} clusters):\n\n"
+                        + "\n\n".join(digest_lines)
+                    ),
+                },
+            ]
+            prep_notes = _call_llm_chat(
+                model=LLM_PREP_MODEL,
+                effort_plan=[LLM_PREP_EFFORT, "low", "none"],
+                messages=prep_messages,
+                max_tokens=16384,
+                label="Stage-1 Prep",
+            )
+            if prep_notes:
+                _ensure_cache_dir()
+                with open(PREP_CACHE_PATH, "w", encoding="utf-8") as handle:
+                    handle.write(prep_notes)
+
+    # Stage 2: deepseek-v4-pro (high reasoning) evaluates & writes the final briefing.
+    prompt = BRIEFING_USER_INSTRUCTIONS.format(date_str=date_str)
+    user_content = prompt + "\n\n"
+    if performance_block:
+        user_content += performance_block + "\n\n"
+    if prep_notes:
+        user_content += (
+            "PRE-DIGESTED FACT SHEET (prepared from all scraped clusters & full bodies):\n\n"
+            + prep_notes
+        )
+    else:
+        user_content += (
+            "CLUSTERED SOURCE DIGEST (fallback — only allowed source material):\n\n"
+            + "\n\n".join(digest_lines)
+        )
+
+    content = _call_llm_chat(
+        model=LLM_MODEL,
+        effort_plan=[LLM_REASONING_EFFORT, "low", "none"],
+        messages=[
+            {"role": "system", "content": BRIEFING_SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ],
+        max_tokens=16384,
+        label="Stage-2 Briefing",
+    )
+    if content:
+        _ensure_cache_dir()
+        with open(BRIEFING_CACHE_PATH, "w", encoding="utf-8") as handle:
+            handle.write(content)
+    return content
 
 
 def _render_briefing_inline_html(text):
@@ -2356,6 +2582,7 @@ if RESUME and not FORCE_RESCRAPE:
             f"({len(sources_done)} sources already done for {_CACHE_DAY})."
         )
 
+pending_scrapers = []
 for source_name, scraper in scrapers:
     if source_name in sources_done and not FORCE_RESCRAPE:
         print(f"Skipped: {source_name} (already completed in cache)")
@@ -2364,22 +2591,32 @@ for source_name, scraper in scrapers:
         print(f"Skipped: {source_name} (reached max {MAX_TOTAL} headlines)")
         if source_name not in sources_done:
             sources_done.append(source_name)
-            _save_json(SOURCES_DONE_PATH, sources_done)
         continue
-    before = len(results)
+    pending_scrapers.append((source_name, scraper))
+
+
+def _run_one_scraper(item):
+    source_name, scraper = item
+    t0 = time.time()
     try:
         scraper()
-        added = len(results) - before
-        print(f"OK: {source_name} ({added} headlines)")
-        if source_name not in sources_done:
-            sources_done.append(source_name)
-        _save_json(SOURCES_DONE_PATH, sources_done)
-        _save_json(ARTICLES_CACHE_PATH, results[:MAX_TOTAL])
+        return source_name, None, time.time() - t0
     except Exception as exc:
-        print(f"FAILED: {source_name} - {exc}")
-        # Persist partial progress so the next run can continue.
-        _save_json(SOURCES_DONE_PATH, sources_done)
-        _save_json(ARTICLES_CACHE_PATH, results[:MAX_TOTAL])
+        return source_name, exc, time.time() - t0
+
+
+if pending_scrapers:
+    with ThreadPoolExecutor(max_workers=min(5, len(pending_scrapers))) as pool:
+        for source_name, err, elapsed in pool.map(_run_one_scraper, pending_scrapers):
+            if err is None:
+                count_src = sum(1 for r in results if r.get("source") == source_name)
+                print(f"OK: {source_name} ({count_src} headlines, {elapsed:.1f}s)")
+                if source_name not in sources_done:
+                    sources_done.append(source_name)
+            else:
+                print(f"FAILED: {source_name} - {err}")
+    _save_json(SOURCES_DONE_PATH, sources_done)
+    _save_json(ARTICLES_CACHE_PATH, results[:MAX_TOTAL])
 
 if not results:
     raise SystemExit("No headlines were scraped. Please check your network connection.")

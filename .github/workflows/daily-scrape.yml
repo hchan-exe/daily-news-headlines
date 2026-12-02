@@ -80,10 +80,13 @@ jobs:
           LLM_BASE_URL: ${{ secrets.VECTIS_BASE_URL }}
           LLM_MODEL: deepseek-v4-pro
           LLM_REASONING_EFFORT: high
+          LLM_PREP_MODEL: deepseek-flash
+          LLM_PREP_EFFORT: high
           LLM_STREAM: "1"
           RESUME: "1"
-          FORCE_BRIEFING: "0"
-          FORCE_BODIES: "0"
+          FORCE_BRIEFING: "1"
+          FORCE_BODIES: "1"
+          FORCE_PREP: "1"
         run: python Newsheadline.py
 
       - name: Upload CSV and run cache
