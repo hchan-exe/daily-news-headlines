@@ -1375,7 +1375,8 @@ def generate_market_briefing(articles, date_str):
 
     payload = {
         "model": LLM_MODEL,
-        "max_tokens": 1600,
+        # High-effort thinking can burn thousands of tokens before the final answer.
+        "max_tokens": 8192,
         "messages": [
             {
                 "role": "system",
@@ -1416,7 +1417,7 @@ def generate_market_briefing(articles, date_str):
                 endpoint,
                 headers=headers,
                 json=payload,
-                timeout=180,
+                timeout=300,
             )
             ctype = (response.headers.get("content-type") or "").lower()
             body_preview = (response.text or "")[:180].replace("\n", " ")
@@ -1434,15 +1435,29 @@ def generate_market_briefing(articles, date_str):
                 )
                 continue
             data = response.json()
-            message = ((data.get("choices") or [{}])[0].get("message") or {})
+            choice = (data.get("choices") or [{}])[0]
+            message = choice.get("message") or {}
             content = (message.get("content") or "").strip()
+            reasoning = (
+                message.get("reasoning_content")
+                or message.get("reasoning")
+                or ""
+            )
+            finish = choice.get("finish_reason")
+            usage = data.get("usage") or {}
             if content:
                 print(
                     f"LLM market briefing generated "
-                    f"({len(content)} chars via {LLM_MODEL})."
+                    f"({len(content)} chars via {LLM_MODEL}; "
+                    f"finish={finish}; "
+                    f"completion_tokens={usage.get('completion_tokens')})."
                 )
             else:
-                print("LLM market briefing returned empty content.")
+                print(
+                    "LLM market briefing returned empty content "
+                    f"(finish={finish}; reasoning_chars={len(str(reasoning))}; "
+                    f"usage={usage})."
+                )
             return content
         except Exception as exc:
             errors.append(f"{endpoint} -> {exc}")
