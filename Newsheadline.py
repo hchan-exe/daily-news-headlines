@@ -56,13 +56,26 @@ LLM_BASE_URL = (
 LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-v4-pro").strip()
 LLM_REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "high").strip()
 # Cap digest size; keep streaming enabled for high-effort / reasoning models.
-LLM_BRIEFING_MAX_HEADLINES = int(os.environ.get("LLM_BRIEFING_MAX_HEADLINES", "55"))
+LLM_BRIEFING_MAX_HEADLINES = int(os.environ.get("LLM_BRIEFING_MAX_HEADLINES", "70"))
 LLM_BRIEFING_RETRIES = int(os.environ.get("LLM_BRIEFING_RETRIES", "1"))
 LLM_STREAM = os.environ.get("LLM_STREAM", "1").strip().lower() not in {"0", "false", "no"}
 # Trafilatura body excerpts for grounding (char budgets keep token cost bounded).
-TRAFILATURA_MAX_ARTICLES = int(os.environ.get("TRAFILATURA_MAX_ARTICLES", "22"))
+TRAFILATURA_MAX_ARTICLES = int(os.environ.get("TRAFILATURA_MAX_ARTICLES", "28"))
 TRAFILATURA_CHARS_PER_ARTICLE = int(os.environ.get("TRAFILATURA_CHARS_PER_ARTICLE", "900"))
-TRAFILATURA_TOTAL_CHARS = int(os.environ.get("TRAFILATURA_TOTAL_CHARS", "14000"))
+TRAFILATURA_TOTAL_CHARS = int(os.environ.get("TRAFILATURA_TOTAL_CHARS", "16000"))
+# Keep Chinese/HK sources in the LLM digest even when Bloomberg dominates the scrape list.
+BRIEFING_SOURCE_QUOTAS = {
+    "Bloomberg": 18,
+    "Reuters": 12,
+    "Yahoo Finance": 8,
+    "Financial Times": 4,
+    "CNBC": 4,
+    "Seeking Alpha": 3,
+    "華爾街見聞": 8,
+    "香港經濟日報": 6,
+    "信報財經": 6,
+}
+CHINESE_SOURCES = {"華爾街見聞", "香港經濟日報", "信報財經"}
 # Prefer archive.ph / r.jina.ai for paywalled Bloomberg bodies when direct fetch fails.
 BLOOMBERG_BODY_ARCHIVE_LIMIT = int(os.environ.get("BLOOMBERG_BODY_ARCHIVE_LIMIT", "12"))
 BLOOMBERG_BODY_READER_LIMIT = int(os.environ.get("BLOOMBERG_BODY_READER_LIMIT", "12"))
@@ -76,8 +89,10 @@ FORCE_BODIES = os.environ.get("FORCE_BODIES", "").strip().lower() in {"1", "true
 # Prefer Trafilatura body excerpts when present; otherwise RSS/meta summaries + headlines.
 BRIEFING_SYSTEM_PROMPT = (
     "You are a senior institutional global macro hedge fund and financial markets analyst. "
-    "Use supplied news content as the sole factual evidence. "
+    "Use supplied news content and the MARKET PERFORMANCE table as the sole factual evidence. "
     "Prioritize full article text over RSS summaries and headlines. "
+    "Chinese and Hong Kong sources (華爾街見聞, 香港經濟日報, 信報財經) are first-class inputs: "
+    "digest them fully and write their facts/implications in clear English. "
     "Never fabricate facts or assume unread article content. "
     "Merge overlapping coverage and prioritize investment materiality. "
     "Separate reported facts from independent market analysis. "
@@ -101,7 +116,9 @@ NEWS PROCESSING:
 OUTPUT FORMAT:
 
 Market Snapshot:
-- Up to 5 bullets covering major market markets performance (1D, MTD, YTD chg%), dominant market themes / trends and cross-asset moves (e.g., equity indicies, sector indicies, fixed income, VIX, commoditity, rates and FX etc.).
+- Start from the MARKET PERFORMANCE table (1D / MTD / YTD). Quote those percentages exactly; do not invent missing figures.
+- Up to 5 bullets covering major index/cross-asset performance plus dominant themes (equities, rates, VIX, commodities, FX).
+- Include China/Hong Kong market colour when Chinese or HK sources provide it.
 
 Priority Developments:
 - Up to 10 developments ranked by investment significance.
@@ -1595,16 +1612,148 @@ def extract_article_body(url):
         return ""
 
 
+def select_briefing_articles(articles):
+    """
+    Build a source-balanced digest list.
+
+    Without quotas, Bloomberg/Reuters fill the first N slots and Chinese/HK
+    outlets never reach the LLM even though they were scraped successfully.
+    """
+    max_n = max(1, LLM_BRIEFING_MAX_HEADLINES)
+    selected = []
+    selected_ids = set()
+    by_source = {}
+    for article in articles:
+        by_source.setdefault(article.get("source", ""), []).append(article)
+
+    # First pass: honour per-source quotas (Chinese/HK included by design).
+    for source, quota in BRIEFING_SOURCE_QUOTAS.items():
+        for article in by_source.get(source, [])[:quota]:
+            key = (article.get("source", ""), article.get("url", ""), article.get("title", ""))
+            if key in selected_ids:
+                continue
+            selected.append(article)
+            selected_ids.add(key)
+            if len(selected) >= max_n:
+                return selected
+
+    # Second pass: fill remaining slots from leftover articles in scrape order.
+    for article in articles:
+        key = (article.get("source", ""), article.get("url", ""), article.get("title", ""))
+        if key in selected_ids:
+            continue
+        selected.append(article)
+        selected_ids.add(key)
+        if len(selected) >= max_n:
+            break
+
+    source_counts = {}
+    for article in selected:
+        src = article.get("source", "") or "?"
+        source_counts[src] = source_counts.get(src, 0) + 1
+    print(
+        "Briefing digest mix: "
+        + ", ".join(f"{k}={v}" for k, v in sorted(source_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    )
+    return selected
+
+
+def build_market_performance_table():
+    """Free Yahoo/yfinance 1D, MTD, YTD performance for major assets."""
+    tickers = [
+        ("^GSPC", "S&P 500"),
+        ("^DJI", "Dow Jones"),
+        ("^IXIC", "Nasdaq"),
+        ("^STOXX50E", "Euro Stoxx 50"),
+        ("^N225", "Nikkei 225"),
+        ("^HSI", "Hang Seng"),
+        ("000001.SS", "Shanghai Comp"),
+        ("^FTSE", "FTSE 100"),
+        ("DX-Y.NYB", "US Dollar Index"),
+        ("^TNX", "US 10Y yield"),
+        ("^VIX", "VIX"),
+        ("GC=F", "Gold"),
+        ("CL=F", "WTI crude"),
+        ("BTC-USD", "Bitcoin"),
+    ]
+    try:
+        import yfinance as yf
+    except ImportError:
+        print("yfinance not installed; MARKET PERFORMANCE table skipped.")
+        return ""
+
+    lines = [
+        "MARKET PERFORMANCE (Yahoo Finance / yfinance; % change):",
+        "Asset | Last | 1D | MTD | YTD",
+    ]
+    ok = 0
+    for symbol, label in tickers:
+        try:
+            hist = yf.Ticker(symbol).history(period="1y", auto_adjust=True)
+            if hist is None or hist.empty or "Close" not in hist:
+                continue
+            close = hist["Close"].dropna()
+            if len(close) < 2:
+                continue
+            last = float(close.iloc[-1])
+            prev = float(close.iloc[-2])
+            d1 = ((last / prev) - 1.0) * 100.0 if prev else None
+
+            last_ts = close.index[-1]
+            month_mask = (close.index.year == last_ts.year) & (
+                close.index.month == last_ts.month
+            )
+            month_start = close.loc[month_mask].iloc[0] if month_mask.any() else None
+            year_mask = close.index.year == last_ts.year
+            year_start = close.loc[year_mask].iloc[0] if year_mask.any() else None
+            mtd = (
+                ((last / float(month_start)) - 1.0) * 100.0
+                if month_start
+                else None
+            )
+            ytd = (
+                ((last / float(year_start)) - 1.0) * 100.0
+                if year_start
+                else None
+            )
+
+            def _fmt(val):
+                return f"{val:+.2f}%" if val is not None else "n/a"
+
+            # Yields: show level and bp-ish daily move context via % still OK for briefing.
+            if symbol == "^TNX":
+                lines.append(
+                    f"{label} | {last:.2f}% | {_fmt(d1)} | {_fmt(mtd)} | {_fmt(ytd)}"
+                )
+            else:
+                lines.append(
+                    f"{label} | {last:.2f} | {_fmt(d1)} | {_fmt(mtd)} | {_fmt(ytd)}"
+                )
+            ok += 1
+        except Exception as exc:
+            print(f"Performance skip {symbol}: {exc}")
+            continue
+
+    if ok == 0:
+        print("MARKET PERFORMANCE table empty.")
+        return ""
+    print(f"MARKET PERFORMANCE table ready ({ok} assets).")
+    return "\n".join(lines)
+
+
 def enrich_articles_with_bodies(articles):
     """Attach article excerpts under a char budget; Bloomberg uses archive/reader fallbacks."""
     if TRAFILATURA_MAX_ARTICLES <= 0 or TRAFILATURA_CHARS_PER_ARTICLE <= 0:
         return articles
 
     cached_bodies = {} if FORCE_BODIES else (_load_json(BODIES_CACHE_PATH, {}) if RESUME else {})
-    # Prefer Bloomberg first so archive/reader budget goes to the highest-value paywalled source.
+    # Prefer Chinese/HK (usually openly readable) then Bloomberg for archive/reader spend.
     ranked = sorted(
-        articles[: max(1, LLM_BRIEFING_MAX_HEADLINES)],
-        key=lambda a: (0 if a.get("source") == "Bloomberg" else 1),
+        select_briefing_articles(articles),
+        key=lambda a: (
+            0 if a.get("source") in CHINESE_SOURCES else 1,
+            0 if a.get("source") == "Bloomberg" else 1,
+        ),
     )
     targets = ranked[:TRAFILATURA_MAX_ARTICLES]
     pending = []
@@ -1701,9 +1850,9 @@ def enrich_articles_with_bodies(articles):
                     article["body"] = body
                     break
 
-    # Enforce total char budget across briefing candidates.
+    # Enforce total char budget across the balanced briefing set.
     used = 0
-    for article in articles[:LLM_BRIEFING_MAX_HEADLINES]:
+    for article in select_briefing_articles(articles):
         body = (article.get("body") or "").strip()
         if not body:
             continue
@@ -1718,7 +1867,9 @@ def enrich_articles_with_bodies(articles):
             used += len(body)
 
     _save_json(BODIES_CACHE_PATH, cached_bodies)
-    body_count = sum(1 for a in articles[:LLM_BRIEFING_MAX_HEADLINES] if a.get("body"))
+    body_count = sum(
+        1 for a in select_briefing_articles(articles) if (a.get("body") or "").strip()
+    )
     print(
         f"Article bodies ready: {body_count} articles, ~{used} chars "
         f"(cap {TRAFILATURA_TOTAL_CHARS}; direct={direct_hits}, "
@@ -1783,13 +1934,19 @@ def _parse_nonstream_chat(response):
 
 
 def build_briefing_digest(articles):
-    briefing_articles = articles[: max(1, LLM_BRIEFING_MAX_HEADLINES)]
+    briefing_articles = select_briefing_articles(articles)
     digest_lines = []
     for idx, article in enumerate(briefing_articles, 1):
-        parts = [f"{idx}. [{article.get('source', '')}] {article.get('title', '')}"]
+        source = article.get("source", "")
+        lang_note = ""
+        if source in CHINESE_SOURCES:
+            lang_note = " [Chinese/HK source — translate facts into English in the briefing]"
+        parts = [
+            f"{idx}. [{source}]{lang_note} {article.get('title', '')}"
+        ]
         summary = (article.get("summary") or "").strip()
         if summary:
-            parts.append(f"Summary: {summary[:220]}")
+            parts.append(f"Summary: {summary[:320]}")
         body = (article.get("body") or "").strip()
         if body:
             parts.append(f"Body: {body}")
@@ -1812,9 +1969,19 @@ def generate_market_briefing(articles, date_str):
             print(f"Resuming cached briefing ({len(cached)} chars).")
             return cached
 
+    performance_block = build_market_performance_table()
     articles = enrich_articles_with_bodies(articles)
     briefing_articles, digest_lines = build_briefing_digest(articles)
     prompt = BRIEFING_USER_INSTRUCTIONS.format(date_str=date_str)
+    user_content = prompt + "\n\n"
+    if performance_block:
+        user_content += performance_block + "\n\n"
+    user_content += (
+        "SOURCE DIGEST (only allowed source material; "
+        "prefer Body over Summary over headline; "
+        "translate Chinese/HK source facts into English):\n\n"
+        + "\n\n".join(digest_lines)
+    )
 
     payload = {
         "model": LLM_MODEL,
@@ -1828,12 +1995,7 @@ def generate_market_briefing(articles, date_str):
             },
             {
                 "role": "user",
-                "content": (
-                    prompt
-                    + "\n\nSOURCE DIGEST (only allowed source material; "
-                    + "prefer Body over Summary over headline):\n\n"
-                    + "\n\n".join(digest_lines)
-                ),
+                "content": user_content,
             },
         ],
     }

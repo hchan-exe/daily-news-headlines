@@ -82,9 +82,9 @@ jobs:
           LLM_REASONING_EFFORT: high
           LLM_STREAM: "1"
           RESUME: "1"
-          # Set either to "1" to redo that stage while keeping other cache.
-          FORCE_BRIEFING: "0"
-          FORCE_BODIES: "0"
+          # One-shot: rebuild briefing with yfinance performance + Chinese digest mix.
+          FORCE_BRIEFING: "1"
+          FORCE_BODIES: "1"
         run: python Newsheadline.py
 
       - name: Upload CSV and run cache
