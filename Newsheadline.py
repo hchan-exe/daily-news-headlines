@@ -39,7 +39,7 @@ MAX_TOTAL = 160
 DEDUP_SIMILAR_TITLES = True
 DEDUP_THRESHOLD = 0.75
 EMAIL_SUBJECT_PREFIX = "Daily News Headlines"
-SEND_EMAIL = False
+SEND_EMAIL = True
 
 # Optional LLM briefing (OpenAI-compatible /v1/chat/completions).
 LLM_API_KEY = (
@@ -115,18 +115,19 @@ NEWS PROCESSING:
 
 OUTPUT FORMAT:
 
-Market Snapshot:
-- Start from the MARKET PERFORMANCE table (1D / MTD / YTD). Quote those percentages exactly; do not invent missing figures.
-- Up to 5 bullets covering major index/cross-asset performance plus dominant themes (equities, rates, VIX, commodities, FX).
-- Include China/Hong Kong market colour when Chinese or HK sources provide it.
+Market Overview:
+- Start from the MARKET PERFORMANCE table (1D / MTD / YTD) and market commentary. Quote those percentages exactly; do not invent missing figures.
+- Up to 5 bullets covering major index/cross-asset performance plus dominant themes across equities, rates, VIX, commodities, FX.
+- Include China/Hong Kong market colour when Chinese or HK sources and yahoo finance provide it.
 
-Priority Developments:
+Top News:
 - Up to 10 developments ranked by investment significance.
-- Use the following format:
+- Use the following format (put Sources last, never inline inside the summary text):
 
 1. [High/Medium] [Region] Theme
-   - Concise summary, using ASD-STE 100 writing style. (Sources: outlet and article ID)
+   - Concise summary, using ASD-STE 100 writing style.
    - Implication: Independent analysis of why it matters, potential market transmission and exposed assets or sectors.
+   - Sources: Outlet and article ID, Outlet and article ID
 
 Regional Updates:
 - United States
@@ -136,12 +137,14 @@ Regional Updates:
 - Other / Emerging Markets
 - Up to 5 additional material developments per region.
 - Use separate Facts and Implication sub-bullets where meaningful.
+- Put Sources on the final sub-bullet of each item.
 - Omit empty sections and previously covered stories.
 
 Risks & Catalysts:
-- Up to 5 upcoming events or unresolved risks identified in the source material.
+- Up to 5 bullets on upcoming events or unresolved risks identified in the source material.
 - Explain their potential investment relevance separately from reported facts.
 - Identify any market consensus expectations / narrative formed or implied by the source material.
+- Put Sources last on each bullet when citations are needed.
 
 ANALYTICAL RULES:
 - Focus on changes in growth, inflation, policy expectations, liquidity, earnings, valuations, market sentiment and risk premia.
@@ -151,9 +154,10 @@ ANALYTICAL RULES:
 - Omit implications that are generic, speculative or unsupported.
 
 STYLE:
-- Plain text, concise bullets, no markdown bolding.
+- Plain text, bullets point form, no markdown bolding.
 - Maximum 650 words; shorter when news flow is light.
-- Avoid repetition except brief thematic references in Market Snapshot.
+- Avoid repetition except brief thematic references in Market Overview.
+- Never embed "(Sources: ...)" inside the middle of a sentence; always place Sources as the last line of that item.
 - All bullet limits are ceilings, not targets.
 - If only headlines or RSS summaries are available for a material story, label the coverage as limited.
 """

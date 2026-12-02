@@ -82,7 +82,8 @@ jobs:
           LLM_REASONING_EFFORT: high
           LLM_STREAM: "1"
           RESUME: "1"
-          FORCE_BRIEFING: "0"
+          # Fresh briefing for production email test (sources-at-end format).
+          FORCE_BRIEFING: "1"
           FORCE_BODIES: "0"
         run: python Newsheadline.py
 
