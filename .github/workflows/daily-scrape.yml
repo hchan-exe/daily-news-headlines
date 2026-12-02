@@ -83,7 +83,7 @@ jobs:
           LLM_STREAM: "1"
           RESUME: "1"
           # Set to "1" to regenerate briefing while keeping scraped articles cache.
-          FORCE_BRIEFING: "1"
+          FORCE_BRIEFING: "0"
         run: python Newsheadline.py
 
       - name: Upload CSV and run cache
