@@ -13,7 +13,7 @@ on:
 jobs:
   scrape-and-email:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -27,6 +27,18 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt
+
+      - name: UTC day stamp
+        id: day
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore same-day run cache
+        uses: actions/cache@v4
+        with:
+          path: .run_cache
+          key: news-day-${{ steps.day.outputs.date }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            news-day-${{ steps.day.outputs.date }}-
 
       - name: Check email and LLM secrets
         env:
@@ -55,67 +67,9 @@ jobs:
             echo "Warning: VECTIS_BASE_URL is missing; LLM briefing will be skipped."
           else
             echo "VECTIS_BASE_URL is present."
-            python - <<'PY'
-          import os, json, urllib.parse, urllib.request
-          base = os.environ["VECTIS_BASE_URL"].strip().rstrip("/")
-          key = os.environ.get("DEEPSEEK_API_KEY", "")
-          parsed = urllib.parse.urlparse(base)
-          print(f"VECTIS host path ends with /v1: {parsed.path.rstrip('/').endswith('/v1')}")
-          headers = {
-              "Authorization": f"Bearer {key}",
-              "Content-Type": "application/json",
-              "Accept": "application/json",
-              "User-Agent": "daily-news-headlines-probe/1.0",
-          }
-          model_urls = [f"{base}/models"]
-          if not parsed.path.rstrip("/").endswith("/v1"):
-              model_urls.append(f"{base}/v1/models")
-          for url in model_urls:
-              req = urllib.request.Request(url, headers=headers, method="GET")
-              try:
-                  with urllib.request.urlopen(req, timeout=45) as resp:
-                      data = json.loads(resp.read().decode("utf-8", "replace"))
-                  ids = [m.get("id") for m in (data.get("data") or []) if isinstance(m, dict)]
-                  deepseekish = [i for i in ids if i and "deepseek" in i.lower()]
-                  print(f"Models OK via {url.split(parsed.netloc,1)[-1]}: total={len(ids)}")
-                  print("DeepSeek-like models: " + (", ".join(deepseekish[:40]) or "(none)"))
-                  if not deepseekish:
-                      print("Sample models: " + ", ".join(ids[:25]))
-              except Exception as exc:
-                  detail = getattr(exc, "read", lambda: b"")()
-                  text = detail.decode("utf-8", "replace")[:200] if detail else str(exc)
-                  print(f"Models FAIL {url.split(parsed.netloc,1)[-1]} -> {text}")
-          candidates = [
-              "deepseek-v4-pro",
-              "deepseek-v4-flash",
-              "deepseek-flash",
-              "deepseek-reasoner",
-              "deepseek-chat",
-              "deepseek/deepseek-v4-pro",
-              "DeepSeek-V4-Pro",
-          ]
-          chat = f"{base}/chat/completions"
-          if not parsed.path.rstrip("/").endswith("/v1"):
-              chat = f"{base}/v1/chat/completions"
-          for model in candidates:
-              payload = json.dumps({
-                  "model": model,
-                  "max_tokens": 8,
-                  "messages": [{"role": "user", "content": "ping"}],
-              }).encode()
-              req = urllib.request.Request(chat, data=payload, headers=headers, method="POST")
-              try:
-                  with urllib.request.urlopen(req, timeout=45) as resp:
-                      print(f"Chat OK model={model} status={resp.status}")
-                      break
-              except Exception as exc:
-                  detail = getattr(exc, "read", lambda: b"")()
-                  text = detail.decode("utf-8", "replace")[:140] if detail else str(exc)
-                  print(f"Chat FAIL model={model} -> {text}")
-          PY
           fi
 
-      - name: Run scraper and send email
+      - name: Run scraper and LLM briefing
         env:
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
           EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
@@ -125,15 +79,18 @@ jobs:
           LLM_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           LLM_BASE_URL: ${{ secrets.VECTIS_BASE_URL }}
           LLM_MODEL: deepseek-v4-pro
-          # high often hits Vectis Cloudflare 524 (~100s). Use low while iterating on prompts.
-          LLM_REASONING_EFFORT: low
+          LLM_REASONING_EFFORT: high
+          LLM_STREAM: "1"
+          RESUME: "1"
         run: python Newsheadline.py
 
-      - name: Upload CSV artifact
+      - name: Upload CSV and run cache
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: daily-news-headlines
-          path: "Daily News Headlines_*.csv"
+          path: |
+            Daily News Headlines_*.csv
+            .run_cache/**
           if-no-files-found: ignore
           retention-days: 14

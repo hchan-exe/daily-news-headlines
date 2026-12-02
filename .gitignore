@@ -3,6 +3,7 @@ __pycache__/
 *.log
 .venv/
 venv/
+.run_cache/
 
 # Daily output archives — generated at runtime
 Daily News Headlines_*.csv
