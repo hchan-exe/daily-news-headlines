@@ -99,44 +99,58 @@ BRIEFING_SYSTEM_PROMPT = (
 )
 
 BRIEFING_USER_INSTRUCTIONS = """\
-Write a concise 24-hour global markets briefing for {date_str} based strictly on the supplied source material.
+Write a crisp, concise 24-hour global markets briefing for {date_str} based strictly on the supplied source material.
 
 CONTENT RULES:
-- Focus on what happened in the last 24 hours: macro data, central banks/rates, earnings, policy/geopolitics, and cross-asset moves.
+- Focus on the last 24 hours: index performance, macro data, central banks/rates, earnings, policy/geopolitics, and notable industry/sector developments.
 - Merge overlapping stories across outlets into a single point.
 - Keep figures, percentages, and dates accurate to the source material; do not guess missing numbers.
 - Do NOT include any source names, outlet tags, URLs, or article IDs anywhere in the output (no "Sources:", no "(Bloomberg #1)", no "[WSCN]").
 - Translate Chinese/HK source facts into natural English.
+- Keep sentences short and punchy — avoid bulky, multi-clause sentences.
 
 OUTPUT FORMAT (use bullet points throughout; bold the first sentence of every bullet):
 
 Market Overview:
-- **Opening summary sentence of overall 24h market tone and equity moves.** Include exact 1D / MTD / YTD figures from the MARKET PERFORMANCE table where relevant.
-- **Rates, FX, commodities, and volatility summary sentence.** Add concise supporting cross-asset context from the past 24 hours.
-- (Up to 4 bullets total in Market Overview.)
+- **Opening summary of 24h market tone and equity moves.** Quote exact 1D / MTD / YTD figures from the MARKET PERFORMANCE table where relevant.
+- **Rates, FX, commodities, and VIX snapshot.** Add brief cross-asset context from the past 24 hours.
+- (Up to 3 concise bullets.)
 
 Key Themes:
 
 US:
-- **First sentence summarizing the top US development.** One short follow-up sentence on key details or market impact if supported by the source.
-- (Up to 5 bullets, ranked by market impact, highest first.)
+- **Short first sentence on the top US market/macro development.** Optional brief follow-up sentence on key detail or impact.
+- (Up to 4 bullets, ranked by impact, highest first.)
 
 Asia:
-- **First sentence summarizing the top Asia / China / Hong Kong development.** One short follow-up sentence on key details or market impact if supported by the source.
-- (Up to 5 bullets, ranked by market impact, highest first.)
+- **Short first sentence on the top Asia / China / HK development.** Optional brief follow-up sentence on key detail or impact.
+- (Up to 4 bullets, ranked by impact, highest first.)
 
 EU:
-- **First sentence summarizing the top European development.** One short follow-up sentence on key details or market impact if supported by the source.
-- (Up to 4 bullets, ranked by market impact, highest first.)
+- **Short first sentence on the top European development.** Optional brief follow-up sentence on key detail or impact.
+- (Up to 3 bullets, ranked by impact, highest first.)
 
 Others:
-- **First sentence summarizing the top Emerging Markets / Rest of World / global cross-asset development.** One short follow-up sentence on key details or market impact if supported by the source.
-- (Up to 4 bullets, ranked by market impact, highest first. Omit a region only if there are no material stories.)
+- **Short first sentence on the top EM / Rest of World development.** Optional brief follow-up sentence on key detail or impact.
+- (Up to 3 bullets, ranked by impact, highest first. Omit only if empty.)
+
+Geopolitics:
+- **Short first sentence on a notable geopolitical, trade, defense, or sanctions development.** Brief context on why it matters.
+- (Up to 4 bullets covering interesting geopolitical stories from the sources.)
+
+Industry News:
+- **Deals and industry:** Group notable M&A, capex, restructuring, or corporate moves (e.g., orders, plant closures, IPOs, layoffs) into 1-2 tight sentences.
+- **AI, tech, and sector themes:** Group notable product launches, chip/cloud moves, cybersecurity, energy, or consumer trends into 1-2 tight sentences.
+- (Up to 3 opportunistic bullets for interesting sector/corporate stories not already covered above.)
+
+Sentiment Breakdown:
+- **Bullish:** Short, precise comma-separated or semicolon-separated list of the main market-positive drivers from the above.
+- **Bearish:** Short, precise comma-separated or semicolon-separated list of the main market-negative risks/headwinds from the above.
 
 STYLE:
 - Bullet points only under each heading.
-- Always wrap ONLY the first sentence of each bullet in **double asterisks** (e.g., `- **Nvidia faced new export-control scrutiny.** Lawmakers questioned...`).
-- Target ~450-650 words total; concise, institutional, scannable, no filler.
+- Wrap ONLY the first sentence (or label before the colon in Industry News / Sentiment Breakdown) in **double asterisks**.
+- Keep sentences tight and scannable; target ~500-700 words total.
 - Use standard UTF-8 punctuation; avoid broken characters.
 """
 
