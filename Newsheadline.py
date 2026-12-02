@@ -75,24 +75,25 @@ SOURCE RULES (mandatory):
 - Rely ONLY on the numbered headline digest below (source, title, short summary, URL).
 - Do NOT browse the web and do NOT use outside knowledge to fill gaps.
 - Do NOT invent numbers, quotes, corporate actions, or geopolitical claims that are not in the digest.
+- If a headline looks ambiguous, paraphrase conservatively from the wording given; do not "complete" the story.
 - If several outlets cover the same story, merge them into one bullet and note overlapping sources briefly.
-- Prefer precision over coverage: skip weak or redundant items.
+- Prefer precision over coverage: skip weak, lifestyle, or redundant items.
 
-OUTPUT FORMAT (plain text only, no markdown bolding **):
+OUTPUT FORMAT (plain text only, no markdown bolding **). Keep the entire answer under ~900 words:
 Market Snapshot:
 - 3 to 5 ultra-concise bullets of the most market-moving facts only.
 
 Priority Ranked Developments:
-Rank bullets by market importance / likely impact (highest first). Use this shape:
+Top 8 bullets only, ranked by market importance / likely impact (highest first). Use this shape:
 1. [Impact: High|Medium|Low] [Region: US|Europe|Asia|Global|China|EM] Theme — one tight factual sentence. Sources: Outlet1, Outlet2
 
-Group remaining items under regional sections, still ranked within each section:
+Then at most 3 bullets per region (skip a section if empty):
 United States:
 Europe:
 Asia / China:
 Other / Cross-asset:
 
-Keep the whole briefing scannable: short bullets, no fluff paragraphs, no speculation labeled as fact.
+Short bullets only. No fluff paragraphs. No speculation labeled as fact.
 """
 
 
