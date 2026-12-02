@@ -56,6 +56,38 @@ LLM_BASE_URL = (
 LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-v4-pro").strip()
 LLM_REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "high").strip()
 
+
+def _llm_endpoint_candidates(base_url):
+    """Return plausible OpenAI-compatible chat completion URLs for a base URL."""
+    from urllib.parse import urlparse
+
+    base = (base_url or "").strip().rstrip("/")
+    if not base:
+        return []
+    parsed = urlparse(base)
+    # If the secret already points at .../chat/completions, use it as-is.
+    if parsed.path.rstrip("/").endswith("/chat/completions"):
+        return [base]
+    candidates = [f"{base}/chat/completions"]
+    # Many gateways expect .../v1 as the OpenAI base_url.
+    if not parsed.path.rstrip("/").endswith("/v1"):
+        candidates.append(f"{base}/v1/chat/completions")
+    # Deduplicate while preserving order.
+    seen = set()
+    ordered = []
+    for url in candidates:
+        if url not in seen:
+            seen.add(url)
+            ordered.append(url)
+    return ordered
+
+
+def _safe_llm_host(base_url):
+    from urllib.parse import urlparse
+
+    parsed = urlparse((base_url or "").strip())
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/") or "(empty)"
+
 # Email: set EMAIL_USER + EMAIL_PASS (Gmail App Password) to send via SMTP.
 # Falls back to local Outlook on Windows when SMTP secrets are not set.
 EMAIL_TO = os.environ.get("EMAIL_TO", "hchan@penjing-am.com")
@@ -1359,39 +1391,64 @@ def generate_market_briefing(articles, date_str):
     if LLM_REASONING_EFFORT:
         payload["reasoning_effort"] = LLM_REASONING_EFFORT
 
-    try:
-        print(
-            f"LLM briefing request: model={LLM_MODEL} "
-            f"effort={LLM_REASONING_EFFORT or 'default'} "
-            f"headlines={len(articles)}"
-        )
-        response = requests.post(
-            f"{LLM_BASE_URL}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {LLM_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=180,
-        )
-        if response.status_code >= 400:
-            raise RuntimeError(
-                f"{response.status_code} {response.text[:400]}"
+    headers = {
+        "Authorization": f"Bearer {LLM_API_KEY}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": (
+            "Mozilla/5.0 (compatible; daily-news-headlines/1.0; "
+            "+https://github.com/hchan-exe/daily-news-headlines)"
+        ),
+    }
+    endpoints = _llm_endpoint_candidates(LLM_BASE_URL)
+    errors = []
+
+    print(
+        f"LLM briefing request: model={LLM_MODEL} "
+        f"effort={LLM_REASONING_EFFORT or 'default'} "
+        f"host={_safe_llm_host(LLM_BASE_URL)} "
+        f"headlines={len(articles)}"
+    )
+
+    for endpoint in endpoints:
+        try:
+            response = requests.post(
+                endpoint,
+                headers=headers,
+                json=payload,
+                timeout=180,
             )
-        data = response.json()
-        message = ((data.get("choices") or [{}])[0].get("message") or {})
-        content = (message.get("content") or "").strip()
-        if content:
-            print(
-                f"LLM market briefing generated "
-                f"({len(content)} chars via {LLM_MODEL})."
-            )
-        else:
-            print("LLM market briefing returned empty content.")
-        return content
-    except Exception as exc:
-        print(f"LLM market briefing skipped: {exc}")
-        return ""
+            ctype = (response.headers.get("content-type") or "").lower()
+            body_preview = (response.text or "")[:180].replace("\n", " ")
+            if "text/html" in ctype or body_preview.lstrip().lower().startswith(
+                ("<!doctype", "<html")
+            ):
+                errors.append(
+                    f"{endpoint} -> {response.status_code} HTML/Cloudflare challenge "
+                    f"({body_preview[:80]})"
+                )
+                continue
+            if response.status_code >= 400:
+                errors.append(
+                    f"{endpoint} -> {response.status_code} {body_preview[:200]}"
+                )
+                continue
+            data = response.json()
+            message = ((data.get("choices") or [{}])[0].get("message") or {})
+            content = (message.get("content") or "").strip()
+            if content:
+                print(
+                    f"LLM market briefing generated "
+                    f"({len(content)} chars via {LLM_MODEL})."
+                )
+            else:
+                print("LLM market briefing returned empty content.")
+            return content
+        except Exception as exc:
+            errors.append(f"{endpoint} -> {exc}")
+
+    print("LLM market briefing skipped: " + " | ".join(errors[:3]))
+    return ""
 
 
 def format_briefing_html(briefing_text):

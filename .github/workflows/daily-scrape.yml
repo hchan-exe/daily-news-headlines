@@ -55,6 +55,42 @@ jobs:
             echo "Warning: VECTIS_BASE_URL is missing; LLM briefing will be skipped."
           else
             echo "VECTIS_BASE_URL is present."
+            python - <<'PY'
+          import os, json, urllib.parse, urllib.request
+          base = os.environ["VECTIS_BASE_URL"].strip().rstrip("/")
+          key = os.environ.get("DEEPSEEK_API_KEY", "")
+          parsed = urllib.parse.urlparse(base)
+          print(f"VECTIS host: {parsed.scheme}://{parsed.netloc}{parsed.path}")
+          endpoints = [f"{base}/chat/completions"]
+          if not parsed.path.rstrip("/").endswith("/v1"):
+              endpoints.append(f"{base}/v1/chat/completions")
+          payload = json.dumps({
+              "model": "deepseek-v4-pro",
+              "max_tokens": 16,
+              "messages": [{"role": "user", "content": "ping"}],
+              "reasoning_effort": "high",
+          }).encode()
+          for endpoint in endpoints:
+              req = urllib.request.Request(
+                  endpoint,
+                  data=payload,
+                  headers={
+                      "Authorization": f"Bearer {key}",
+                      "Content-Type": "application/json",
+                      "Accept": "application/json",
+                      "User-Agent": "daily-news-headlines-probe/1.0",
+                  },
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=45) as resp:
+                      body = resp.read(200).decode("utf-8", "replace")
+                      print(f"Probe OK {resp.status} {endpoint} body={body[:120]!r}")
+              except Exception as exc:
+                  detail = getattr(exc, "read", lambda: b"")()
+                  text = detail.decode("utf-8", "replace")[:160] if detail else str(exc)
+                  print(f"Probe FAIL {endpoint} -> {text}")
+          PY
           fi
 
       - name: Run scraper and send email
