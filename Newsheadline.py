@@ -39,9 +39,9 @@ MAX_TOTAL = 160
 DEDUP_SIMILAR_TITLES = True
 DEDUP_THRESHOLD = 0.75
 EMAIL_SUBJECT_PREFIX = "Daily News Headlines"
-SEND_EMAIL = True
+SEND_EMAIL = False
 
-# Optional LLM briefing at the top of the email (OpenAI-compatible /v1/chat/completions).
+# Optional LLM briefing (OpenAI-compatible /v1/chat/completions).
 LLM_API_KEY = (
     os.environ.get("LLM_API_KEY")
     or os.environ.get("DEEPSEEK_API_KEY")
@@ -55,6 +55,42 @@ LLM_BASE_URL = (
 ).strip().rstrip("/")
 LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-v4-pro").strip()
 LLM_REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "high").strip()
+
+# Edit this prompt to change how the 24h summary & commentary is written.
+# The model only sees the scraped headline/summary/URL digest below — not full article pages.
+BRIEFING_SYSTEM_PROMPT = (
+    "You write precise, concise institutional market briefings. "
+    "Use only facts present in the provided headline digest. "
+    "Never invent prices, quotes, catalysts, or outcomes that are not stated there. "
+    "If something is unclear or missing, omit it rather than guessing."
+)
+
+BRIEFING_USER_INSTRUCTIONS = """\
+You are a senior global macro & financial markets analyst preparing a morning briefing for {date_str}.
+
+SOURCE RULES (mandatory):
+- Rely ONLY on the numbered headline digest below (source, title, short summary, URL).
+- Do NOT browse the web and do NOT use outside knowledge to fill gaps.
+- Do NOT invent numbers, quotes, corporate actions, or geopolitical claims that are not in the digest.
+- If several outlets cover the same story, merge them into one bullet and note overlapping sources briefly.
+- Prefer precision over coverage: skip weak or redundant items.
+
+OUTPUT FORMAT (plain text only, no markdown bolding **):
+Market Snapshot:
+- 3 to 5 ultra-concise bullets of the most market-moving facts only.
+
+Priority Ranked Developments:
+Rank bullets by market importance / likely impact (highest first). Use this shape:
+1. [Impact: High|Medium|Low] [Region: US|Europe|Asia|Global|China|EM] Theme — one tight factual sentence. Sources: Outlet1, Outlet2
+
+Group remaining items under regional sections, still ranked within each section:
+United States:
+Europe:
+Asia / China:
+Other / Cross-asset:
+
+Keep the whole briefing scannable: short bullets, no fluff paragraphs, no speculation labeled as fact.
+"""
 
 
 def _llm_endpoint_candidates(base_url):
@@ -1360,18 +1396,12 @@ def generate_market_briefing(articles, date_str):
         summary = (article.get("summary") or "").strip()
         if summary:
             line += f" — {summary[:260]}"
+        url = (article.get("url") or "").strip()
+        if url:
+            line += f" | {url}"
         digest_lines.append(line)
 
-    prompt = (
-        f"You are a senior global macro & financial markets analyst preparing a morning briefing for {date_str}.\n"
-        "Read all the headlines and summaries below from the last 24 hours across Bloomberg, Reuters, FT, CNBC, "
-        "WallstreetCN, HKET, HKEJ, and Seeking Alpha. Merge overlapping stories and write a crisp, factual briefing in plain text:\n\n"
-        "Market Overview:\n"
-        "2-4 sentences summarizing the key global market moves and macro/geopolitical backdrop across the US, Europe, and Asia.\n\n"
-        "Key Themes (Last 24h):\n"
-        "- 5 to 7 concise bullet points grouping the most important developments (e.g. AI/tech, central banks/rates, China/Asia, Europe, deals/earnings).\n"
-        "Keep it objective, scannable, and free of markdown bolding (**)."
-    )
+    prompt = BRIEFING_USER_INSTRUCTIONS.format(date_str=date_str)
 
     payload = {
         "model": LLM_MODEL,
@@ -1380,11 +1410,15 @@ def generate_market_briefing(articles, date_str):
         "messages": [
             {
                 "role": "system",
-                "content": "You write concise, institutional-grade daily market briefings.",
+                "content": BRIEFING_SYSTEM_PROMPT,
             },
             {
                 "role": "user",
-                "content": prompt + "\n\n" + "\n".join(digest_lines),
+                "content": (
+                    prompt
+                    + "\n\nHEADLINE DIGEST (only allowed source material):\n"
+                    + "\n".join(digest_lines)
+                ),
             },
         ],
     }
@@ -1709,13 +1743,20 @@ def send_email_outlook(subject, html_body):
     mail.Send()
 
 
+briefing_text = generate_market_briefing(articles, today)
+if briefing_text:
+    print("\n=== 24h Summary & Market Commentary ===\n")
+    print(briefing_text)
+    print("\n=== End briefing ===\n")
+else:
+    print("No LLM briefing generated.")
+
 if not SEND_EMAIL or os.environ.get("SKIP_EMAIL", "").strip().lower() in {"1", "true", "yes"}:
     print("Email sending is paused. CSV saved; nothing was sent.")
     raise SystemExit(0)
 
 use_smtp = bool(EMAIL_USER and EMAIL_PASS)
 subject = f"{EMAIL_SUBJECT_PREFIX} - {today}"
-briefing_text = generate_market_briefing(articles, today)
 inline_images = collect_inline_images(articles)
 html_body = build_digest_email(articles, today, inline_images, briefing_text=briefing_text)
 running_on_actions = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
