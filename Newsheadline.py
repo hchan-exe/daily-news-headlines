@@ -42,9 +42,19 @@ EMAIL_SUBJECT_PREFIX = "Daily News Headlines"
 SEND_EMAIL = True
 
 # Optional LLM briefing at the top of the email (OpenAI-compatible /v1/chat/completions).
-LLM_API_KEY = (os.environ.get("LLM_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
-LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
-LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini").strip()
+LLM_API_KEY = (
+    os.environ.get("LLM_API_KEY")
+    or os.environ.get("DEEPSEEK_API_KEY")
+    or os.environ.get("OPENAI_API_KEY")
+    or ""
+).strip()
+LLM_BASE_URL = (
+    os.environ.get("LLM_BASE_URL")
+    or os.environ.get("VECTIS_BASE_URL")
+    or "https://api.openai.com/v1"
+).strip().rstrip("/")
+LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-v4-pro").strip()
+LLM_REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "high").strip()
 
 # Email: set EMAIL_USER + EMAIL_PASS (Gmail App Password) to send via SMTP.
 # Falls back to local Outlook on Windows when SMTP secrets are not set.
@@ -1331,29 +1341,53 @@ def generate_market_briefing(articles, date_str):
         "Keep it objective, scannable, and free of markdown bolding (**)."
     )
 
+    payload = {
+        "model": LLM_MODEL,
+        "max_tokens": 1600,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You write concise, institutional-grade daily market briefings.",
+            },
+            {
+                "role": "user",
+                "content": prompt + "\n\n" + "\n".join(digest_lines),
+            },
+        ],
+    }
+    # DeepSeek V4 thinking mode: temperature is ignored; effort is controlled here.
+    if LLM_REASONING_EFFORT:
+        payload["reasoning_effort"] = LLM_REASONING_EFFORT
+
     try:
+        print(
+            f"LLM briefing request: model={LLM_MODEL} "
+            f"effort={LLM_REASONING_EFFORT or 'default'} "
+            f"headlines={len(articles)}"
+        )
         response = requests.post(
             f"{LLM_BASE_URL}/chat/completions",
             headers={
                 "Authorization": f"Bearer {LLM_API_KEY}",
                 "Content-Type": "application/json",
             },
-            json={
-                "model": LLM_MODEL,
-                "temperature": 0.2,
-                "max_tokens": 700,
-                "messages": [
-                    {"role": "system", "content": "You write concise, institutional-grade daily market briefings."},
-                    {"role": "user", "content": prompt + "\n\n" + "\n".join(digest_lines)},
-                ],
-            },
-            timeout=60,
+            json=payload,
+            timeout=180,
         )
-        response.raise_for_status()
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"{response.status_code} {response.text[:400]}"
+            )
         data = response.json()
-        content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        message = ((data.get("choices") or [{}])[0].get("message") or {})
+        content = (message.get("content") or "").strip()
         if content:
-            print(f"LLM market briefing generated ({len(content)} chars via {LLM_MODEL}).")
+            print(
+                f"LLM market briefing generated "
+                f"({len(content)} chars via {LLM_MODEL})."
+            )
+        else:
+            print("LLM market briefing returned empty content.")
         return content
     except Exception as exc:
         print(f"LLM market briefing skipped: {exc}")

@@ -28,11 +28,13 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Check email secrets
+      - name: Check email and LLM secrets
         env:
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
           EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          VECTIS_BASE_URL: ${{ secrets.VECTIS_BASE_URL }}
         run: |
           missing=0
           if [ -z "$EMAIL_USER" ]; then echo "Missing secret: EMAIL_USER"; missing=1; fi
@@ -44,6 +46,16 @@ jobs:
             exit 1
           fi
           echo "Email secrets are present."
+          if [ -z "$DEEPSEEK_API_KEY" ]; then
+            echo "Warning: DEEPSEEK_API_KEY is missing; LLM briefing will be skipped."
+          else
+            echo "DEEPSEEK_API_KEY is present."
+          fi
+          if [ -z "$VECTIS_BASE_URL" ]; then
+            echo "Warning: VECTIS_BASE_URL is missing; LLM briefing will be skipped."
+          else
+            echo "VECTIS_BASE_URL is present."
+          fi
 
       - name: Run scraper and send email
         env:
@@ -52,9 +64,10 @@ jobs:
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           EMAIL_CC: ${{ secrets.EMAIL_CC }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
-          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+          LLM_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          LLM_BASE_URL: ${{ secrets.VECTIS_BASE_URL }}
+          LLM_MODEL: deepseek-v4-pro
+          LLM_REASONING_EFFORT: high
         run: python Newsheadline.py
 
       - name: Upload CSV artifact

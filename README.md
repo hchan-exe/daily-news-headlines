@@ -11,7 +11,7 @@ Bloomberg, Reuters, Financial Times, CNBC, Seeking Alpha, 華爾街見聞, 香�
 - Per-source headline limits, article thumbnails, and a logo fallback
 - Bloomberg: every story in the Most Popular list on [bloomberg.com/latest](https://www.bloomberg.com/latest) from the last 24 hours. The standfirst comes from RSS when the same URL is there, otherwise from an existing [archive.ph](https://archive.ph/) snapshot, then from a public reader proxy. New archive captures are not submitted.
 - Reuters: stories from the last 24 hours on the [US](https://www.reuters.com/markets/us/), [Asia](https://www.reuters.com/markets/asia/), and [Europe](https://www.reuters.com/markets/europe/) market sections
-- Optional LLM briefing: when `LLM_API_KEY` (or `OPENAI_API_KEY`) is set, an OpenAI-compatible model synthesizes all headlines into a **24h Summary & Market Commentary** block at the top of the email
+- Optional LLM briefing: when `DEEPSEEK_API_KEY` and `VECTIS_BASE_URL` are set, DeepSeek V4 Pro synthesizes all headlines into a **24h Summary & Market Commentary** block at the top of the email
 - Title deduplication with fuzzy matching
 - CSV export with date-stamped filename
 - HTML email digest via **Gmail SMTP** (GitHub Actions / any machine) or **local Outlook** (Windows)
@@ -75,9 +75,10 @@ In the repo: **Settings → Secrets and variables → Actions → New repository
 | `EMAIL_PASS` | Gmail App Password (not your normal password) |
 | `EMAIL_TO` | Corporate inbox, e.g. `hchan@penjing-am.com` |
 | `EMAIL_FROM` | Optional; defaults to `EMAIL_USER` |
-| `LLM_API_KEY` | Optional; OpenAI-compatible API key for the top 24h market commentary |
-| `LLM_BASE_URL` | Optional; defaults to `https://api.openai.com/v1` |
-| `LLM_MODEL` | Optional; defaults to `gpt-4o-mini` |
+| `DEEPSEEK_API_KEY` | Optional; OpenAI-compatible API key for the top 24h market commentary |
+| `VECTIS_BASE_URL` | Optional; OpenAI-compatible base URL, e.g. `https://your-host/v1` |
+| `LLM_MODEL` | Hardcoded in the workflow to `deepseek-v4-pro` |
+| `LLM_REASONING_EFFORT` | Hardcoded in the workflow to `high` |
 
 ### 3. Run it
 
